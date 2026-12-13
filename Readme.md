@@ -22,15 +22,18 @@ pydtcpip is a foundation library for recovering broadcast recordings from aging 
 
 - [Main features](#main-features)
 - [Supported devices](#supported-devices)
+  - [Model-specific notes](#model-specific-notes)
+  - [Family profiles](#family-profiles)
 - [Installation](#installation)
 - [Using the reference CLI implementation](#using-the-reference-cli-implementation)
   - [1. Preparing credentials](#1-preparing-credentials)
   - [2. Checking recording devices and program information](#2-checking-recording-devices-and-program-information)
   - [3. Saving recordings from a PC through Move transfers](#3-saving-recordings-from-a-pc-through-move-transfers)
-  - [4. Receiving recordings as a dubbing destination](#4-receiving-recordings-as-a-dubbing-destination)
+  - [4. Browsing recorders and moving recordings interactively](#4-browsing-recorders-and-moving-recordings-interactively)
   - [5. Streaming playback](#5-streaming-playback)
-  - [6. Running without interaction](#6-running-without-interaction)
-  - [7. Firewall and network settings](#7-firewall-and-network-settings)
+  - [6. Receiving recordings as a dubbing destination](#6-receiving-recordings-as-a-dubbing-destination)
+  - [7. Running without interaction](#7-running-without-interaction)
+  - [8. Firewall and network settings](#8-firewall-and-network-settings)
 - [Using pydtcpip as a Python library](#using-pydtcpip-as-a-python-library)
 - [Received data format and metadata](#received-data-format-and-metadata)
 - [Device-specific behavior and contributing to compatibility](#device-specific-behavior-and-contributing-to-compatibility)
@@ -53,24 +56,123 @@ pydtcpip is a foundation library for recovering broadcast recordings from aging 
 - **Asynchronous Python library (`DLNAClient`, `DTCPClient`, `DubbingReceiver`)**: DTCP-IP reception can be integrated into any Python application through Pydantic models and type-safe events
 - **Home device discovery and metadata retrieval**: Discovery of recording devices (DLNA media servers) through SSDP, and retrieval of program information and copy control information by browsing directories (reference CLI implementation: `discover` / `info`)
 - **Client-initiated Move transfers (copying and moving under Dubbing 10 (ダビング10))**: Implements mutual authentication, decryption, finalization (`FINALIZE`) after persisting the destination data, and completion (`COMPLETE`), with the ability to resume finalization alone after a disconnection without receiving the data again (`move` / `resume`)
-- **Listening for incoming dubbing transfers as a DTCP-IP-compatible NAS**: Reception of recordings and program information from TVs and recorders that have no streaming functionality and only support push dubbing started from the device's own menu (送り出しダビング) (`receive`)
+- **Interactive interface combining discovery, program information and Move transfers**: The functions of `discover`, `info`, `move` and `resume` on one screen, showing recorders, folders, program information, qualities, sizes and copy counts side by side and moving several selected recordings in sequence (`tui`)
 - **Streaming reception without consuming the copy count**: Data delivery with backpressure control through asynchronous callbacks, and transfer to FFplay or similar tools through standard output (`stream`)
-- **Diagnostic data export**: Export of protocol responses from unsupported models with identifying information and program titles masked for issue reports (`dump --mask-private`)
+- **Listening for incoming dubbing transfers as a DTCP-IP-compatible NAS**: Reception of recordings and program information from TVs and recorders that have no streaming functionality and only support push dubbing started from the device's own menu (送り出しダビング) (`receive`)
+- **Diagnostic data export**: Export of protocol responses from unsupported models with identifying information and program titles masked for troubleshooting and pull requests (`dump --mask-private`)
 
-When a recording device serves both the stored format (`DLNA.ORG_CI=0`) and a converted format, the lossless stored format is selected preferentially.
+Transfers select the main recording in its stored quality, using `DLNA.ORG_CI` and family-specific metadata to distinguish it from converted and mobile versions. An AVC or nasne three-times recording is transferred in that recorded format; original quality does not require DR mode. Dedicated Move resources are preferred for dubbing and excluded from streaming selection, including explicit selection with `--resource`.
+
+`info` numbers resources in the order advertised by the device, identifies the default streaming and Move selections, and distinguishes the main recording from converted or mobile versions. It displays device-provided mode names when available, together with reported resolution, codec and bitrate, such as `1280x720 (AVC / 3 Mbps)`. If the device supplies insufficient information, the CLI warns that the selected resource's quality is unknown.
+
+To select a resource explicitly, pass its number from `info` as `--resource N` to `stream` or `move` for the same recording. Alternatively, pass its URL to `stream URL` or `move recording.m2ts --url URL`. Resource numbers and direct URLs are mutually exclusive; `--resource` cannot be combined with a URL.
 
 ## Supported devices
 
-| Model | Discovery / recording listings | Move | Push dubbing reception | Streaming |
-| --- | --- | --- | --- | --- |
-| Toshiba REGZA 43Z570L | Verified | Verified | Verified | Verified |
-| Toshiba DBR-Z620 | Verified | Verified | Verified | Verified |
-| SIE nasne | Unverified (profile implemented) | Unverified (profile implemented) | Not applicable (the device has no display output) | Unverified (profile implemented) |
+**The table distinguishes discovery and metadata retrieval from successful media transfers.**  
+“Verified” denotes maintainer testing; “Reported” denotes community testing linked from the model name. “Unverified” means that no successful test of that operation has been recorded, rather than that the device is incompatible.
+
+Models are grouped by device family, with older models first within each group. Sony and Buffalo nasne models are grouped together as one series.
+
+| Model / report | Discovery | Recording listings | Streaming (non-Move) | Move | Push dubbing reception |
+| --- | --- | --- | --- | --- | --- |
+| [Sony nasne CECH-ZNR1J](https://github.com/tsukumijima/pydtcpip/issues/21) | Reported | Reported | Reported | [Reported](https://github.com/tsukumijima/pydtcpip/pull/25) | Not supported |
+| [Sony nasne CECH-ZNR2J](https://github.com/tsukumijima/pydtcpip/issues/34) | Unverified | Reported | Reported | [Reported](https://github.com/tsukumijima/pydtcpip/issues/34#issuecomment-7191012829) | Unverified |
+| [Sony nasne (model unspecified)](https://github.com/tsukumijima/pydtcpip/issues/16) | Reported (API) | Reported (API) | Reported (DR and 3x, API) | [Reported](https://github.com/tsukumijima/pydtcpip/issues/16#issuecomment-6994279457) | Unverified |
+| [Buffalo nasne NS-N100](https://github.com/tsukumijima/pydtcpip/issues/4) | Reported ([see note](#model-specific-notes)) | Reported | Unverified | Unverified | Not supported |
+| [Toshiba REGZA 42ZG1](https://github.com/tsukumijima/pydtcpip/issues/22) | Not detected | Unverified | Unverified | Unverified | Reported |
+| [Toshiba REGZA 50Z740XS](https://github.com/tsukumijima/pydtcpip/issues/34) | Unverified | Reported | Reported (including time-shift recordings) | [Reported directly from time-shift recordings](https://github.com/tsukumijima/pydtcpip/issues/34#issuecomment-7191012829) | Unverified |
+| Toshiba REGZA 43Z570L | Verified | Verified | Verified | Refused to start | Verified |
+| [Toshiba REGZA 43M550M](https://github.com/tsukumijima/pydtcpip/issues/8) | Reported | Reported | [Authentication and start of reception reported](https://github.com/tsukumijima/pydtcpip/issues/8#issuecomment-7187026479) | Unverified | Unverified |
+| [Toshiba RD-BR600](https://github.com/tsukumijima/pydtcpip/issues/31) | Unverified (direct URL used) | Reported | Reported (full recording, API) | Unverified | Unverified |
+| Toshiba DBR-Z620 | Verified | Verified | Verified | Verified | Verified |
+| [Toshiba REGZA DBR-4KZ200](https://github.com/tsukumijima/pydtcpip/issues/19) | Reported | Reported (including time-shift recordings) | Unverified | Unverified | Unverified |
+| [Toshiba REGZA DBR-M4010](https://github.com/tsukumijima/pydtcpip/issues/34) | Unverified | Reported | Reported (including time-shift recordings) | [Reported](https://github.com/tsukumijima/pydtcpip/issues/34#issuecomment-7191012829) (save time-shift recordings to USB HDD first) | Unverified |
+| [Panasonic TZ-WR500P](https://github.com/tsukumijima/pydtcpip/issues/33) | Reported | Reported | Full recording saved | Media request refused (HTTP 503) | Unverified |
+| [Panasonic VIERA TH-65LX950](https://github.com/tsukumijima/pydtcpip/issues/14#issuecomment-7005316755) | Reported | Reported | Reported | Refused to start | Reported |
+| [Panasonic VIERA TV-43W90B](https://github.com/tsukumijima/pydtcpip/issues/32) | Reported | Reported | Full recording saved in standby | Refused to start | Unverified |
+| [Panasonic DMR-BXT3000](https://github.com/tsukumijima/pydtcpip/issues/7) | Reported | Reported | Unverified | Unverified | Unverified |
+| [Panasonic DMR-BRX/BCX2060](https://github.com/tsukumijima/pydtcpip/issues/6) | Reported | Reported | [Full recording saved](https://github.com/tsukumijima/pydtcpip/issues/11) | Unverified | Unverified |
+| [Panasonic DMR-BRW1060](https://github.com/tsukumijima/pydtcpip/issues/20) | Reported | Reported ([see note](#model-specific-notes)) | [Full recording saved](https://github.com/tsukumijima/pydtcpip/issues/20#issuecomment-7157451142) | [Reported](https://github.com/tsukumijima/pydtcpip/issues/20#issuecomment-7157451142) | Unverified |
+| [Panasonic DMR-2W101](https://github.com/tsukumijima/pydtcpip/issues/11) | External script only | Reported (API) | Full recording saved | Unverified | Unverified |
+| [Panasonic DIGA DMR-2W202](https://github.com/tsukumijima/pydtcpip/pull/37) | Reported | Reported ([see note](#model-specific-notes)) | Reported | Reported | Unverified |
+| [Panasonic DIGA DMR-4SE102](https://github.com/tsukumijima/pydtcpip/issues/26) | Reported | Reported | Unverified (4K advertises DTCP2) | Unverified | Unverified |
+| [Panasonic DIGA DMR-4TS204](https://github.com/tsukumijima/pydtcpip/issues/27) | Reported | Reported | Reported | Reported (including final Move) | Unverified |
+| [Panasonic DIGA DMR-4TS204S](https://github.com/tsukumijima/pydtcpip/issues/15) | Reported | Reported | Reported | Reported | Unverified |
+| [Sony BDZ-ZW1500](https://github.com/tsukumijima/pydtcpip/issues/2) | Reported | Reported | Reported (10 seconds) | Unverified | Unverified |
+| [Sony BDZ-FBT2200](https://github.com/tsukumijima/pydtcpip/issues/12) | Unverified | Reported (API) | Reported | Unverified | Unverified |
+| [Sony PC TV Plus](https://github.com/tsukumijima/pydtcpip/issues/13) | Unverified | Reported with fresh connections | Reported (full recordings, API) | Unverified | Unverified |
+| [Sharp AQUOS BD-W2700](https://github.com/tsukumijima/pydtcpip/issues/1) | Reported | Reported | Unverified | Unverified | Unverified |
+| [Synology DS1520+ / sMedio DTCP Move](https://github.com/tsukumijima/pydtcpip/issues/28) | Reported | Reported | [Reported](https://github.com/tsukumijima/pydtcpip/pull/29) (select a recording to use its metadata) | Unverified | Unverified |
+
+If discovery fails on Windows, select your PC's LAN address with `--interface`.
+
+### Model-specific notes
+
+- **Sony and Buffalo nasne**
+  - Start transfers from the PC.  
+    The [nasne HOME migration feature](https://www.buffalo.jp/s3/guide/ns-n100/04/ja/recorder/dubbing.html) requires the destination nasne to start the transfer.
+  - For GET Move from a Sony nasne, select the recorder from the device list or specify its description URL with `--server`.
+    If a Python application calls `DTCPClient.move()` directly, pass `reconnect_without_authentication=True` for this source.
+- **Buffalo nasne NS-N100**
+  - If the nasne stops answering discovery requests, run `pydtcpip discover --timeout 35` to give its periodic announcements time to arrive.  
+    The TUI listens for these announcements in the background and lists the initial search results as soon as they are ready.
+  - If the nasne disappears from discovery even with the correct `--interface`, it may still be reachable by its device description URL.  
+    Pass the URL to `info --server`.  
+    In the TUI, press `+` and enter the URL.  
+    See the reports for [Windows](https://github.com/tsukumijima/pydtcpip/issues/4#issuecomment-6960981018) and [macOS](https://github.com/tsukumijima/pydtcpip/issues/17).
+  - Copy-controlled recordings received through nasne HOME migration have only the final Move available.  
+    pydtcpip displays `Copies remaining: 0` for these recordings because the count excludes that final Move.  
+    A successful final Move deletes the recording from the source nasne.
+- **REGZA TVs**
+  - For the 43Z570L, run `receive` on the PC and start dubbing from the TV.  
+    In testing, the TV refused to start a Move initiated from the PC.
+  - Other REGZA TV models may also support only dubbing initiated from the TV.
+  - For dubbing from the 50Z740XS's own menu, the [manual (p. 147)](https://cs.regza.com/document/manual/100016_07r0.pdf#page=147) directs users to save a time-shift recording to a normal recording drive first.
+- **Panasonic VIERA TV-43W90B**
+  - If media requests return HTTP 503 while the TV is on, try streaming in standby.  
+    The TV's recording list remained available in both states, and 4K recordings were absent from the network listing.
+- **Panasonic DMR-BRW1060**
+  - Protected folders can return UPnP error 720 even with home streaming enabled and the PC allowed on the recorder.  
+    If this occurs, `dump` records the response and continues with other folders. The recording list can be accessed without DTCP-IP credentials when the recorder allows it.
+- **Panasonic DIGA DMR-2W202**
+  - Live tuner channels and separately stored mobile versions appear beside recordings. A mobile version advertises only a 640x360 resource and is not selected by default; pass `--resource 1` to transfer it explicitly.
+- **Panasonic DIGA DMR-4TS204**
+  - 4K originals use DTCP2. The advertised 2K conversions returned HTTP 503 in the [streaming tests](https://github.com/tsukumijima/pydtcpip/issues/27#issuecomment-7071794483).
+- **Panasonic DIGA DMR-4TS204S**
+  - If `info` lists only converted resources for a recording, choose a resource number from that list.  
+    Pass it to `stream` or `move` as `--resource N` for the same recording.
+- **Sony PC TV Plus**
+  - `DLNAClient()` opens a fresh TCP connection for each SOAP request.  
+    A caller-supplied `aiohttp.ClientSession` keeps its own connector settings.  
+    Set `aiohttp.TCPConnector(force_close=True)` on that session for PC TV Plus.
+
+### Family profiles
 
 Details of the implemented specification scope and design principles are summarized in [Implemented specifications and design principles](#implemented-specifications-and-design-principles) later in this document.
 
-> [!NOTE]  
-> A device profile (`sie_nasne`) for SIE nasne is also implemented, but its operation is unverified because no physical device is available.
+**Family profiles provide the metadata support listed below; transfer results are recorded separately in the table above.**  
+Profiles marked as unverified in the CLI still require hardware validation of their family-specific parsing and optional queries. A successful basic transfer on a model does not verify every feature of its profile.
+
+All profiles retain standard recording metadata, media resource attributes and device-provided extension fields. The table lists additional interpretation and queries; fields and services must be supplied by the device to be available.
+
+| Family | Profile | Metadata support |
+| --- | --- | --- |
+| Sony / Buffalo nasne | `nasne` | Copy counts, extended recording details, thumbnails, estimated chapter positions, and identification of DR, three-times and mobile versions and Move resources |
+| Toshiba / TVS REGZA TVs | `toshiba_regza_tv` | Toshiba metadata support below, plus broadcast network and service IDs available only in recording listings |
+| Toshiba / REGZA recorders | `toshiba` | Copy counts, frame rates, chapter queries and USB drive names from recording folders |
+| Panasonic DIGA / VIERA | `panasonic` | Resource copy counts, chapters, recording-mode names, and identification of converted resources from URLs, HD/VGA references and alternative resource elements |
+| Sony BDZ | `sony_bdz` | Copy counts, chapters, recording details, actual recording start, storage information and identification of main and mobile recording versions |
+| Sony PC TV Plus | `sony_pctv` | Copy counts from Sony metadata |
+| Sharp AQUOS | `sharp` | Copy counts and chapters; recording-mode and other Sharp fields retained as extension metadata |
+| I-O DATA REC-ON | `recon` | Resource copy counts, chapters through an advertised tag action and recording details from compatible services |
+| I-O DATA RECBOX | `recbox` | Sony, Toshiba, Sharp and Panasonic copy counts, plus Sony, Sharp and Panasonic chapters retained by the server |
+| Buffalo LinkStation | `linkstation` | Sony, Toshiba, Sharp and Panasonic copy counts, plus Sony, Sharp and Panasonic chapters retained by the server |
+| Cable / satellite set-top boxes | `stb` | Resource copy counts, advertised chapter tags and compatible recording-detail services |
+| Compatible Hikari TV boxes | `stb_hikaritv` | Set-top box metadata and the dedicated recording container |
+| STW2000 | `stb_stw2000` | Set-top box metadata and the STW2000 recording container |
+| AM900 | `stb_am900` | Set-top box metadata and the AM900 recording container |
+| Standard DLNA servers | `generic` | Standard recording and resource metadata, with device-provided extension fields retained without family-specific interpretation |
 
 > [!IMPORTANT]  
 > **DTCP-IP itself is a standard that defines mutual authentication and encrypted transfer, while recording listings and protection information are exchanged through DLNA / UPnP at the preceding stage.**  
@@ -78,7 +180,7 @@ Details of the implemented specification scope and design principles are summari
 > For this reason, models not listed above may work as they are, or they may require additional support.
 > 
 > pydtcpip isolates these device-dependent behaviors in library modules called "profiles" so that issues specific to a particular recording device can be addressed easily without affecting other recording devices.  
-> **If pydtcpip does not work with your TV or recorder, please share information as described in [Device-specific behavior and contributing to compatibility](#device-specific-behavior-and-contributing-to-compatibility) below.**
+> **If pydtcpip does not work with your TV or recorder, please see [Device-specific behavior and contributing to compatibility](#device-specific-behavior-and-contributing-to-compatibility) below to fix device support on your hardware and submit a pull request.**
 
 ## Installation
 
@@ -100,7 +202,7 @@ To develop or run it from source, run `uv sync` in the repository, then launch i
 
 pydtcpip itself is an asynchronous Python library for integration into applications.  
 The bundled `pydtcpip` command was developed as a reference implementation for operation checks and research, with the aim of checking connectivity to real devices and validating the protocol.  
-It implements the functions needed to transfer recorded data, including an interactive program selection screen (TUI), a progress bar showing transfer progress, and a resume function for interrupted transfers.
+It implements the functions needed to transfer recorded data, including an interactive interface that combines device discovery, program information and Move transfers, a progress bar showing transfer progress, and a resume function for interrupted transfers.
 
 ### 1. Preparing credentials
 
@@ -155,49 +257,44 @@ $ pydtcpip discover
 │ REGZA-43Z570L │ TOSHIBA TVS REGZA │ 43Z570L │ toshiba_regza_tv │ http://192.168.1.73:20003/description.xml │
 │ DBR-Z620      │ TOSHIBA           │ DBRZ6   │ toshiba          │ http://192.168.1.44:55247/dms/            │
 └───────────────┴───────────────────┴─────────┴──────────────────┴───────────────────────────────────────────┘
-
-# Select a device and recording, and display the ID, program information, and protection information
-$ pydtcpip info
-                                 Recorders
-┏━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━┓
-┃ Number ┃ Name          ┃ Manufacturer      ┃ Model   ┃ Profile          ┃
-┡━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━┩
-│      1 │ REGZA-43Z570L │ TOSHIBA TVS REGZA │ 43Z570L │ toshiba_regza_tv │
-│      2 │ DBR-Z620      │ TOSHIBA           │ DBRZ6   │ toshiba          │
-└────────┴───────────────┴───────────────────┴─────────┴──────────────────┘
-Recorder number [1/2]: 1
-                  REGZA-43Z570L contents
-┏━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━━━━━━┓
-┃ Number ┃ Type   ┃ Name       ┃ Date ┃ Copies remaining ┃
-┡━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━┩
-│      1 │ Folder │ すべて     │      │                  │
-│      2 │ Folder │ 未視聴     │      │                  │
-│      3 │ Folder │ 曜日別     │      │                  │
-│      4 │ Folder │ ジャンル別 │      │                  │
-│      5 │ Folder │ 連ドラ別   │      │                  │
-└────────┴────────┴────────────┴──────┴──────────────────┘
-Number [1/2/3/4/5]: 1
-                                                 REGZA-43Z570L contents
-┏━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┓
-┃ Number ┃ Type      ┃ Name                                             ┃ Date                ┃ Copies remaining       ┃
-┡━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━┩
-│      1 │ Recording │ モーサテサタデー【アンソロピック上場へ】         │ 2026-11-14T10:00:00 │ Not reported by device │
-│      2 │ Recording │ 昼サテ                                          │ 2026-11-13T11:13:00 │ Not reported by device │
-└────────┴───────────┴──────────────────────────────────────────────────┴─────────────────────┴────────────────────────┘
-Number [1/2]: 1
-                             モーサテサタデー【アンソロピック上場へ】
-┌───────────────────────────────────────┬─────────────────────────────────────────────────────────┐
-│ ID                                    │ 20100200000000/2010_M000020261114095950000000000001.dtv │
-│ Date                                  │ 2026-11-14T10:00:00                                     │
-│ Duration                              │ 0:55:03.000                                             │
-│ Channel                               │ テレ東                                                  │
-│ Copies remaining (recording metadata) │ Not reported by device                                  │
-│ Move support (protocolInfo)           │ Not reported by device                                  │
-│ Transfer copy control                 │ Available after transfer starts                         │
-│ Resource 1                            │ Original format DTCP_MPEG_TS_JP_T                       │
-│ Resource 2                            │ Original format MPEG_TTS_CP                             │
-└───────────────────────────────────────┴─────────────────────────────────────────────────────────┘
 ```
+
+Run `pydtcpip info` to select a recorder and recording interactively, or specify both directly as below. This example uses synthetic recording metadata; the available fields and quality options depend on the device.
+
+```text
+$ pydtcpip info --server http://192.0.2.20:5000/description.xml --id V_42 --basic
+Profile: generic
+                                 Example recording
+┌───────────────────────────────────────────────┬─────────────────────────────────┐
+│ ID                                            │ V_42                            │
+│ Date                                          │ 2026-01-01T20:00:00+09:00       │
+│ Duration                                      │ 0:30:00.000                     │
+│ Channel                                       │ Example channel                 │
+│ Copies remaining (recording metadata)         │ Unsupported format              │
+│ Selected resource Move support (protocolInfo) │ Yes                             │
+│ Transfer copy control                         │ Available after transfer starts │
+│ Resource 1                                    │ 1920x1080 (MPEG-2 / 18 Mbps)    │
+│ Resource 1: Recording version                 │ Original recording              │
+│ Resource 1: DLNA.ORG_PN                       │ DTCP_MPEG_TS_JP_T               │
+│ Resource 1: Default selection                 │ Streaming, Move                 │
+│ Resource 1: Duration                          │ 0:30:00.000                     │
+│ Resource 2                                    │ 1280x720 (AVC / 3 Mbps)         │
+│ Resource 2: Recording version                 │ Converted or mobile version     │
+│ Resource 2: DLNA.ORG_PN                       │ DTCP_AVC_TS_JP_AAC_T            │
+│ Resource 2: Duration                          │ 0:30:00.000                     │
+└───────────────────────────────────────────────┴─────────────────────────────────┘
+```
+
+`info` also displays scheduled broadcast times, video/audio information, original copy-count values and available chapters. Sony-compatible services and nasne can supply additional recording details.  
+Optional queries run by default; a failed query is reported while the available program information remains visible. Use `--basic` to read only the ordinary listing, or `--json` to export the collected metadata, source responses and query statuses.
+
+```bash
+pydtcpip info --basic
+pydtcpip info --json --server http://192.0.2.20:5000/description.xml --id RECORDING_ID
+```
+
+Finite copy counts are displayed excluding the final Move: a device count of 10 becomes nine copies, and a count of 1 means only the final Move remains.  
+The original field and value are also retained. Missing values remain unknown, and unlimited-copy markers are kept separate from finite counts.
 
 ### 3. Saving recordings from a PC through Move transfers
 
@@ -208,13 +305,18 @@ This method is completed entirely through operations on the PC (client), without
 $ pydtcpip move recording.m2ts
 ```
 
+To choose a different quality, inspect the same recording with `info`, then pass its resource number. For example, `pydtcpip move recording.m2ts --resource 2` uses resource 2 after interactive recording selection. Omit `--resource` to use the default stored recording.
+
+Recordings that the device reports as protected (`upnp:writeStatus` is `PROTECTED`) are not moved; release the protection on the recording device first.  
+If the device refuses to start a Move, for example while it is recording, `move` fails before any data is transferred and no copy is consumed; try again later.
+
 > [!NOTE]  
 > **Some recording device models do not store program information or time information in the SIT (Selection Information Table) of MPEG2-TS recordings (partial TS).**  
 > This information generally appears to be stored in recordings made on REGZA TVs.
 > 
-> To keep metadata such as program information accessible after dubbing, **the program information XML (DIDL-Lite format) retrieved through DLNA for the recording is saved alongside the recorded data (`.m2ts`) as `(recording filename).xml` at the same time.**  
-> For example, if you specify `recording.m2ts` as the saved filename, the XML is saved as `recording.xml` in the same directory.  
-> The information stored in the program information XML varies by recording device (model-dependent).
+> **The CLI saves program information as XML and JSON sidecars before transferring the recording.**  
+> For `recording.m2ts`, these files are `recording.xml` and `recording.metadata.json` in the same directory. The JSON also contains available chapters, additional recording details and their acquisition status.  
+> The available information depends on the device; see [Received data format and metadata](#received-data-format-and-metadata) for the contents of each file.
 
 > [!WARNING]  
 > **A Move operation consumes one copy from the source's copy count.**  
@@ -236,7 +338,84 @@ If the transfer is interrupted before finalization is requested, the Move is can
 > In that case, pydtcpip deletes the resume information and saves the received video in `.recording.m2ts.part`.  
 > If the source's remaining copy count has decreased or the recording has been deleted, the Move has already been finalized on the source.
 
-### 4. Receiving recordings as a dubbing destination
+### 4. Browsing recorders and moving recordings interactively
+
+<img width="100%" alt="pydtcpip tui screenshot" src="https://github.com/user-attachments/assets/170f6577-f90b-4c82-828d-963b9159afff" /><br>
+
+**The `tui` subcommand provides the functions of `discover`, `info`, `move` and `resume` together in an interactive interface.**  
+Recorders found on the network appear on the left, the folders and recordings of the selected recorder in the middle, and details of the highlighted recording on the right.  
+For streaming to a player, receiving push dubbing or exporting diagnostics, use `stream`, `receive` or `dump` directly.
+
+```bash
+# Save moved recordings in the current directory
+$ pydtcpip tui
+# Save moved recordings in another directory
+$ pydtcpip tui ~/Videos
+```
+
+The recording table shows the date, length, quality, size and remaining copies of each recording, using the resource that a Move would transfer.  
+Sizes marked `~` are estimated from the advertised bitrate and duration, and sizes marked `*` are the encrypted transfer size because the device did not report the saved size.  
+When the cursor rests on a recording, the details pane also shows every advertised quality, chapters and additional program information from the device.
+
+| Key | Action |
+| --- | --- |
+| `Enter` / `Backspace` | Open the highlighted recorder or folder / return to the parent folder |
+| `Space` / `a` | Select or deselect the highlighted recording / every recording in the folder |
+| `v` | Choose another quality for the highlighted recording (the stored recording is used by default) |
+| `m` | Review and move the selected recordings |
+| `/` / `s` | Filter titles in the folder / change the sort order |
+| `c` | Cancel the active transfer before finalization |
+| `+` | Add a recorder by its device description URL when discovery does not find it |
+| `l` / `q` | Show the log / quit |
+
+Selected recordings are marked with `■` (yellow when another quality is chosen), and the same column shows the state of recordings queued during the session: `Q` queued, `M` moving, `D` done, `R` finalization must be resumed, `C` the source rejected finalization, `F` failed and `S` stopped.  
+To filter while a Japanese input method is in kana mode, `・` and `／` also open the title filter.
+
+The mouse works as in htop: a click moves the cursor, a double click opens or selects the row, the wheel moves the cursor, and clicking a column heading sorts by that column.
+
+`m` opens a confirmation listing each recording with its copy count, size and destination file, together with warnings for recordings that only have the final Move left, unknown copy counts and versions other than the stored recording.  
+Recordings are saved as `<title>-<identifier>.m2ts` in the directory given to `tui`, which can also be changed on the confirmation screen, with the same XML and JSON metadata files as the `move` subcommand, and are transferred one at a time.  
+Recordings whose destination files already exist and recordings that the device reports as protected are excluded, and a recording listed in several folders is moved only once.
+
+> [!WARNING]  
+> **Each Move consumes one copy from the source, and a recording with only the final Move left, or one that prohibits copying, is deleted from the source.**  
+> Check the warnings on the confirmation screen before starting.
+
+If a Move does not complete, the queue pauses and explains whether the source may have consumed a copy.
+
+If the source refuses to start a Move and offers an original-quality stream, choose **Save in original quality**. The source recording and its copy count stay unchanged. The queue labels the result **Saved via stream**.
+To save later recordings from the same device without another prompt if their Moves are also refused, select the checkbox before saving. The choice applies only to the current queue.
+
+A Move interrupted after finalization was requested appears in the transfer list as requiring resumption; press `Enter` on it to finalize without receiving the recording again.  
+Sources that discard their resume information after a disconnection during finalization, such as DBR-Z620, reject this resumption; see the note in [section 3](#3-saving-recordings-from-a-pc-through-move-transfers) for what is kept and how to check whether the Move was finalized.  
+Quitting during finalization waits until it finishes, and quitting during reception asks before cancelling the transfer, which keeps the copy on the source.
+
+The interface needs a terminal. For scripts and other non-interactive use, use the subcommands.
+
+### 5. Streaming playback
+
+**The `stream` subcommand provides functionality equivalent to recorded program streaming playback in DTCP-IP-compatible remote viewing applications. It decrypts the MPEG-2 TS stream sent by the recording device as it arrives and writes it to standard output.**  
+Because logs, progress bars, and selection screens are all written to standard error, you can pipe the stream to an external MPEG2-TS-compatible player such as FFplay for streaming playback.
+
+The following command is an example of streaming a program selected interactively on the recorder, using FFplay for deinterlacing and libaribcaption to display subtitles in [ARIB STD-B24](https://www.arib.or.jp/kikaku/kikaku_hoso/desc/std-b24.html) format (ARIB subtitles).  
+
+```bash
+$ pydtcpip stream | ffplay -loglevel panic -nostats -autoexit \
+  -vf 'yadif=mode=send_field:parity=auto:deint=interlaced' \
+  -scodec libaribcaption -sub_type bitmap \
+  -i pipe:0
+```
+
+> [!NOTE]  
+> The FFmpeg / FFplay packages provided by Linux distributions may not include [libaribcaption](https://github.com/xqq/libaribcaption), which is required to display ARIB subtitles.  
+> [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) distributes FFmpeg builds that include libaribcaption, so we recommend using those builds.
+
+> [!TIP]  
+> You can specify the time range to receive in milliseconds with the `--start-ms` and `--end-ms` options.  
+> This functionality is primarily provided for implementing seeking when using the library, but it is also available through the CLI.  
+> The range returned by the device may extend before or after the specified positions, and the decoder may produce warnings at the first and last frame boundaries.
+
+### 6. Receiving recordings as a dubbing destination
 
 **For recording devices that only support push dubbing from their own menus, you can receive recorded data by using the `receive` subcommand to have the PC listen as a DTCP-IP-compatible NAS (DTCP-IP-compatible DLNA server).**
 
@@ -258,7 +437,8 @@ $ pydtcpip receive recordings --source 192.0.2.20
 Once the server starts, use the recording device's remote control to select the recorded program for dubbing on its screen, then select "pydtcpip" as the dubbing destination and start dubbing.  
 
 > [!NOTE]  
-> **Received recordings are saved as `.m2ts`, and program information XML retrieved through DLNA (DIDL-Lite format, described above) is saved as `.xml`, in the specified directory.**  
+> **Received recordings are saved as `.m2ts`, with program metadata in `.xml` and `.metadata.json` sidecars in the specified directory.**  
+> Incoming transfers preserve the metadata supplied by the sender, including its original XML. Additional source queries require a discovered media server and are available through `info` and client-initiated `move`.  
 > The program title provided through DLNA is normally used as the filename.  
 > To stop the server from listening, press Ctrl+C.
 
@@ -266,32 +446,9 @@ Once the server starts, use the recording device's remote control to select the 
 > **As with the `move` subcommand, dubbing consumes one copy from the source's copy count.**  
 > For recordings with no copies remaining and only a final move available, or recordings such as Copy Once recordings that prohibit further copying and permit only a move, this operation deletes the source recording, and it cannot be restored. Please exercise sufficient caution.
 
-### 5. Streaming playback
+### 7. Running without interaction
 
-**The `stream` subcommand provides functionality equivalent to recorded program streaming playback in DTCP-IP-compatible remote viewing applications. It decrypts the MPEG-2 TS stream sent by the recording device as it arrives and writes it to standard output.**  
-Because logs, progress bars, and selection screens are all written to standard error, you can pipe the stream to an external MPEG2-TS-compatible player such as FFplay for streaming playback.
-
-The following command is an example of streaming a program on the recorder selected through the TUI, using FFplay for deinterlacing and libaribcaption to display subtitles in [ARIB STD-B24](https://www.arib.or.jp/kikaku/kikaku_hoso/desc/std-b24.html) format (ARIB subtitles).  
-
-```bash
-$ pydtcpip stream | ffplay -loglevel panic -nostats -autoexit \
-  -vf 'yadif=mode=send_field:parity=auto:deint=interlaced' \
-  -scodec libaribcaption -sub_type bitmap \
-  -i pipe:0
-```
-
-> [!NOTE]  
-> The FFmpeg / FFplay packages provided by Linux distributions may not include [libaribcaption](https://github.com/xqq/libaribcaption), which is required to display ARIB subtitles.  
-> [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) distributes FFmpeg builds that include libaribcaption, so we recommend using those builds.
-
-> [!TIP]  
-> You can specify the time range to receive in milliseconds with the `--start-ms` and `--end-ms` options.  
-> This functionality is primarily provided for implementing seeking when using the library, but it is also available through the CLI.  
-> The range returned by the device may extend before or after the specified positions, and the decoder may produce warnings at the first and last frame boundaries.
-
-### 6. Running without interaction
-
-For batch execution and similar uses, you can skip interactive TUI selection by specifying the URL of the recording device's DTCP-IP-compatible DLNA server with `--server` (`-s`) and the recording ID with `--id`.
+For batch execution and similar uses, you can skip interactive selection by specifying the URL of the recording device's DTCP-IP-compatible DLNA server with `--server` (`-s`) and the recording ID with `--id`.
 
 Interaction is also skipped when standard input is not a terminal, but we recommend specifying `--server` explicitly for automated execution to avoid selecting the wrong device.  
 To also skip the confirmation before the `move` subcommand runs, add `--yes` (`-y`).
@@ -305,13 +462,26 @@ $ pydtcpip stream --server http://192.0.2.20:5000/description.xml --id RECORDING
   -i pipe:0
 ```
 
+To select a particular quality in a script, use the number shown by `info` for that recording. The following examples select resource 2 for each operation; a resource marked `Move only` is available to `move`, but not to `stream`.
+
+```bash
+$ pydtcpip move recording.m2ts --server http://192.0.2.20:5000/description.xml --id RECORDING_ID --resource 2 --yes
+$ pydtcpip stream --server http://192.0.2.20:5000/description.xml --id RECORDING_ID --resource 2 | ffplay -loglevel panic -nostats -autoexit \
+  -vf 'yadif=mode=send_field:parity=auto:deint=interlaced' \
+  -scodec libaribcaption -sub_type bitmap \
+  -i pipe:0
+```
+
 > [!NOTE]  
 > If the URL of the served resource is known, you can also specify it directly, as in `stream URL` or `move recording.m2ts --url URL --yes`.  
-> When you specify a URL directly, the DLNA recording listing is not retrieved, so neither the program information `.xml` nor the remaining copy count from metadata is retrieved.  
+> Use either `--resource N` with a recording or a direct URL; combining them is an error.
+> When you specify a URL directly, the DLNA recording listing is not retrieved, so program metadata sidecars and the remaining copy count from metadata are unavailable.  
 
-### 7. Firewall and network settings
+### 8. Firewall and network settings
 
-Unicast discovery responses use UDP port 57000, while listening for incoming dubbing transfers uses UDP port 1900 and TCP port 57000.  
+Unicast discovery responses use UDP port 57000.  
+Device announcements and incoming dubbing discovery use UDP port 1900.  
+Incoming dubbing transfers use TCP port 57000.  
 If your firewall is enabled, allow incoming traffic from your home network (adjust the address range to match your home environment).
 
 The following command is an example of allowing listening on port 57000 in an environment with UFW enabled.
@@ -326,6 +496,7 @@ $ sudo ufw allow from 192.0.2.0/24 to any port 57000
 > [!TIP]  
 > By default, discovery runs simultaneously on each IPv4 network, even when wired LAN and Wi-Fi are both in use. To limit discovery to a particular network, you can specify the PC's IPv4 address with the `--interface` option as shown below.  
 > You can change the discovery port with `--search-port` before the subcommand (`0` lets the OS assign a port automatically).
+> Use a response port other than UDP 1900 if you want the `discover` command to listen for announcements as well.
 >
 > ```bash
 > $ pydtcpip --interface 192.0.2.10 discover
@@ -370,10 +541,10 @@ async def main() -> None:
     ):
         server = await dlna.get_server('http://192.0.2.20:5000/description.xml')
         recording = await server.get_metadata('RECORDING_ID')
-        if not isinstance(recording, Recording) or recording.original_resource is None:
-            raise ValueError('The recording has no streamable original resource.')
+        if not isinstance(recording, Recording) or recording.original_move_resource is None:
+            raise ValueError('The recording has no original-quality resource for Move.')
         await client.move(
-            recording.original_resource,
+            recording.original_move_resource,
             FileSink(output),
             on_resume_state=save_resume_state,
         )
@@ -385,6 +556,10 @@ asyncio.run(main())
 > [!WARNING]  
 > **The Python API's `client.move()` consumes the source's copy count without displaying a confirmation prompt.**  
 > Please check the target recording and the remaining copy count in the calling application.
+
+For metadata retrieval, `await server.collect_metadata(recording)` returns a `RecordingMetadata` archive containing the listing, optional chapters, additional details and query statuses. Use `additional=False` to package only the listing without extra network requests.  
+`await server.get_chapters(recording)` requests chapters separately, while `server.extension` exposes family-specific operations such as `SonyExtension.get_title_info()` and `NasneExtension.get_title_list()`. These operations share the media server's HTTP session.  
+`server.iter_recordings()` traverses the family's recording containers, and `server.get_service_description(service)` exposes the actions and ordered arguments advertised by a UPnP service. Ordinary `browse()` and `get_metadata()` calls perform only their usual listing request.
 
 > [!TIP]  
 > If you use your own storage location, such as an OS keychain, you can pass bytes directly to `DeviceCredentials(certificate=..., private_key=...)` without using `DeviceStore`.  
@@ -420,16 +595,28 @@ However, whether subtitles and data broadcasts are included or only video and au
 > As a practical tendency, devices such as TVs that mainly use DR (Direct Recording) mode to record broadcasts without conversion often retain subtitles and the full set of program metadata in the TS. This tendency has been observed on actual REGZA TVs.  
 > In contrast, for recordings compressed with AVC (H.264) or similar formats, some recorders may not include program title or broadcast time descriptors in the SIT (as described above).
 > 
-> For this reason, **`move` and `receive` in the reference CLI implementation save DIDL-Lite XML (`.xml`) retrieved through DLNA as a sidecar file alongside the `.m2ts` file.**  
+> For this reason, **`move` and `receive` in the reference CLI implementation save XML and JSON metadata sidecars alongside the `.m2ts` file.**  
 > DIDL-Lite stores broadcast metadata such as program titles, detailed descriptions, broadcast dates and times, channel names, genres, and remaining copy counts, and also includes manufacturer- and model-specific extension elements.  
-> **We recommend keeping `.m2ts` and `.xml` together when archiving so that programs can be identified later, even for recordings from recorders that do not store program information inside the TS.**
+> **Keep `.m2ts`, `.xml` and `.metadata.json` together when archiving so that programs can be identified later, including information absent from the TS.**
+
+The XML retains the established DIDL-Lite item format, with ARIB broadcast symbols converted to readable Unicode. The JSON contains parsed fields alongside the source XML values before that conversion, resource attributes, raw copy counts, their interpretation and observation times.  
+For client-initiated Move, it also includes the device description, service descriptions used by optional queries, chapters and additional responses. The source item XML is reserialized, so namespace prefixes and whitespace can differ from the response; incoming transfers additionally preserve the sender's complete `CreateObject` XML unchanged.
+The JSON's `responses` field retains complete HTTP and SOAP response bodies, headers, status codes and observation times even when their metadata format cannot be parsed.
+
+Device-wide capability declarations are kept separate from recording-specific Move permission, and HEAD and GET response metadata are recorded independently. Panasonic HTTP errors include the device's `error-info` and `Error.pxn.panasonic.com` fields when available. For Panasonic copy counts, the CLI uses individual recording metadata when sufficient and queries the parent listing when the selected resource's count is missing.
+
+nasne chapter times are estimated from thumbnail positions. The original positions are retained, including entries that cannot be converted to a time.
+
+The JSON records whether each optional query succeeded, was omitted, is unsupported, was not requested or failed. Transfer headers, copy-control observations and receipt, persistence and Move lifecycle events are appended separately; a transfer failure retains the collected metadata, and `resume` updates an existing archive.  
+If an event update fails, the CLI logs a warning and continues saving and finalizing the recording. Subsequent events retry the metadata update with the accumulated history, but the saved history can remain incomplete if the storage error persists.  
+Metadata sidecars contain no authentication keys or Move resume secrets. They do contain program titles and device addresses, so treat them as personal archives when sharing files.
 
 ## Device-specific behavior and contributing to compatibility
 
 As described above, **at the DLNA / UPnP layer, conventions differ by manufacturer and device not only in how the remaining Dubbing 10 copy count is represented, but also in proprietary SOAP actions, extension headers, the placement of namespace declarations, and even the meaning of HTTP status codes when a client is not registered.**
 
 **For this reason, reliable operation across all TVs and recorders requires validation based on responses from real devices and expansion of device profiles.**  
-If you use an unverified model, please help by providing device responses through the `dump` command.  
+If you use an unverified model, use the `dump` command to capture its responses when troubleshooting or implementing a profile fix.  
 The following command can export device descriptions, service definitions, recording listings, and video HEAD responses without requiring credentials or consuming the copy count.
 
 ```bash
@@ -462,9 +649,28 @@ Check the output for unmasked information before sharing it.
 ```
 
 > [!NOTE]  
-> When submitting an operation report in an [issue](https://github.com/tsukumijima/pydtcpip/issues), please attach logs exported with `--mask-private`.  
-> The `--mask-private` option exports DLNA / UPnP communication logs using an allowlist to retain only technical attributes, masking program titles, broadcast dates and times, device names, and similar information, and replacing UDNs, IP addresses, and MAC addresses with documentation values.  
+> When sharing exported device responses publicly (such as alongside a pull request or operation log), always export them with `--mask-private`.  
+> The `--mask-private` option retains known technical attributes and unknown integers from 0 to 999 without leading zeros, which can help identify undocumented counters and status values. Fields named as identifiers, credentials, personal data, or dates are excluded from this integer exception. Program titles, broadcast dates and times, and user-assigned device names are masked; recording IDs and resource URL references receive consistent aliases, while UDNs, IP addresses, and MAC addresses are replaced with documentation values.  
+> Retaining unknown short integers is a diagnostic compromise and does not guarantee anonymity.  
 > Before publishing, please check the contents for any unmasked information as a precaution.
+
+> [!IMPORTANT]  
+> **Please fix unsupported devices on your side and send a pull request, rather than only opening an issue.**  
+> I have received far more compatibility reports and "this does not work on my recorder" issues than expected.  
+> It is difficult for me to spare more time on this project.  
+> Honestly, guessing causes from reports alone for hardware I do not own is difficult because device-specific quirks are involved (and I cannot verify fixes unless you test them anyway).  
+> Operation logs themselves are somewhat useful, but issues kept piling up faster than expected and got noisy, so I have turned off issue notifications.
+> 
+> Many compatibility reports already appear to be written with users' own LLM agents, which is completely fine.  
+> **If you are going to report an incompatibility, please have your LLM agent go as far as fixing it on your device and submit a pull request from the start.**  
+> Doing so prevents issues from multiplying endlessly and gives me hardware-verified code without extra effort on my end.
+> 
+> Anticipating this, **pydtcpip isolates device-specific behavior into independent profiles per manufacturer and model, so changes can be merged quickly unless they modify core behavior across the codebase.**  
+> Even when core behavior needs adjustment for a specific model, it can be implemented as a device-specific hook.  
+> As long as your change does not break other models and works on your actual device, I will merge it promptly, **so please use your agent and send a PR rather than just dropping an issue.**
+> 
+> This project was originally vibe-coded (though intended to be robust), and working across many environments matters above all else, so I am actively accepting PRs here.  
+> In short, **having an LLM write even more code myself for hardware I do not own is too much work, so please fix your model locally and bring your contributions together.**
 
 ## Research material
 
@@ -595,7 +801,7 @@ The supported scope and excluded functions are as follows.
 | UPnP / DLNA | SSDP discovery and advertisement / ContentDirectory browsing / CreateObject / DestroyObject / GENA event notifications (on the dubbing receiver side) / `protocolInfo` / `TimeSeekRange` / `X_GetDLNAUploadProfiles` | Recording scheduling / electronic program guide (EPG) / manufacturer-specific conversion preparation for devices / playback control of general-purpose media players |
 | DTCP-IP authentication / cryptography | Full Authentication (ECDSA / ECDH) / IP TTL = 3 restriction / RTT proximity checks / PCP (AES-128-CBC decryption and E-EMI retrieval) / SRM signature verification, revocation checks, and mutual updates | Enhanced Full Authentication / PCP2 / remote access outside the home / DTCP+ |
 | Move / transfer / streaming | Normal streaming (`on_data` backpressure control) / GET Move (`FINALIZE` / `COMPLETE` / `CANCEL` / resume) / POST Move reception (`DubbingReceiver`) | Providing a playback streaming server as a DTCP Source |
-| Device compatibility | Handling metadata and HTTP status differences through an inheritable profile tree (`generic` → `toshiba` → `toshiba_regza_tv`, and `generic` → `sie_nasne`) | Proprietary extensions of unverified models (supported by adding profiles based on real-device responses) |
+| Device compatibility | An inheritable profile tree for recorder, NAS and set-top box metadata, with separate optional communication extensions | Hardware verification of the additional families and queries listed under Supported devices |
 
 The implementation is designed to follow the publicly available DTCP V1 / V1SE, DLNA, and ARIB specifications and real-device behavior as faithfully as possible.
 

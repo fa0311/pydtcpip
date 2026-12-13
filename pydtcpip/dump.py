@@ -3,21 +3,29 @@
 import ipaddress
 import re
 from collections.abc import Callable
+from html import escape, unescape
 from pathlib import Path
 from typing import Literal
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import aiohttp
 from pydantic import BaseModel, ConfigDict
 
 from pydtcpip.dlna.client import MediaServer
+from pydtcpip.errors import DLNAError
 from pydtcpip.models import Container, Recording
 
 
 _REDACTED_TEXT = 'redacted'
 
-# Retain only values known to be non-sensitive and redact all others
-## Vendor-specific elements and attributes may contain program content in places a denylist cannot anticipate
+# Retain known technical values and short unknown integers for compatibility research
+## Names indicating identifiers, credentials, personal data, or dates exclude the integer exception
+_SHORT_INTEGER_PATTERN = re.compile(r'(?:0|[1-9][0-9]{0,2})')
+_SENSITIVE_NAME_PATTERN = re.compile(
+    r'id$|identifier|uuid|udn|serial|credential|password|passwd|passphrase|pin|secret|token|auth|key|mac|address|owner|user|account|'
+    r'date|time|^(?:start|end)$|title|name|description',
+    re.IGNORECASE,
+)
 
 # DIDL-Lite elements whose text is needed for compatibility and does not identify a program
 _KEPT_DIDL_TEXTS = frozenset(
@@ -29,6 +37,8 @@ _KEPT_DIDL_TEXTS = frozenset(
         'genreCode',
         'copycount',
         'COGCount',
+        'ccnum',
+        'rrate',
         'playbackState',
         # Broadcast network and service IDs are public and do not identify a program or user
         ## REGZA TVs include regza:network_id and regza:service_id only in BrowseDirectChildren responses
@@ -38,6 +48,7 @@ _KEPT_DIDL_TEXTS = frozenset(
         'createClass',
         'searchClass',
         'res',
+        'EncContentURI',
     )
 )
 # DIDL-Lite attributes to retain (resource format, size, duration, and item identifiers)
@@ -58,12 +69,16 @@ _KEPT_DIDL_ATTRIBUTES = frozenset(
         'bitrate',
         'resolution',
         'framerate',
+        'recordQuality',
+        'recMode',
         'cleartextSize',
         'updateCount',
         'nrAudioChannels',
         'sampleFrequency',
         'bitsPerSample',
         'colorDepth',
+        # Remaining copy counts are small integers, and the same value is retained for element text
+        'CopyCount',
     )
 )
 
@@ -168,7 +183,9 @@ class DumpedFile(BaseModel):
 class Redactor:
     """
     Mask identifiers and program content in device responses.
-    Retain only element, attribute, and header values known to be non-sensitive; redact all others.
+    Retain known technical values and unknown integers from 0 to 999 without leading zeros.
+    Exclude fields named as identifiers, credentials, personal data, or dates from the integer exception.
+    Short unknown integers are a diagnostic compromise, not a guarantee of anonymity.
     Replace UUIDs, MAC and IP addresses, and recording timestamps embedded in retained values with documentation values.
     Use consistent replacements so relationships such as shared UDNs and addresses remain traceable.
     Replace XML tokens without rebuilding the document, preserving details such as namespace declaration placement.
@@ -219,7 +236,12 @@ class Redactor:
                 name_match = _TAG_NAME_PATTERN.match(token)
                 local_name = name_match.group(1).rpartition(':')[2] if name_match is not None else ''
                 output.append(
-                    _ATTRIBUTE_PATTERN.sub(lambda attribute: self._redact_attribute(attribute, kept_attributes), token)
+                    _ATTRIBUTE_PATTERN.sub(
+                        lambda attribute: self._redact_attribute(
+                            attribute, kept_attributes, [*element_stack, local_name]
+                        ),
+                        token,
+                    )
                 )
                 if token.endswith('/>') is False:
                     element_stack.append(local_name)
@@ -229,10 +251,18 @@ class Redactor:
             ## Apply the same rule to text before and after child elements
             current = element_stack[-1] if len(element_stack) > 0 else ''
             is_capability = kind == 'description' and current.startswith('X_')
+            text_value = token[9:-3] if is_cdata is True else unescape(token)
             if token.strip() == '':
                 output.append(token)
             elif current in kept_texts or is_capability is True:
-                output.append(self._mask_url(token) if current == 'res' else self._mask_identifiers(token))
+                if current in ('res', 'EncContentURI'):
+                    value = token[9:-3] if is_cdata is True else unescape(token)
+                    masked = self._mask_url(value)
+                    output.append(f'<![CDATA[{masked}]]>' if is_cdata is True else escape(masked, quote=False))
+                else:
+                    output.append(self._mask_identifiers(token))
+            elif self._is_short_integer(text_value, element_stack):
+                output.append(token)
             else:
                 leading = token[: len(token) - len(token.lstrip())]
                 trailing = token[len(token.rstrip()) :]
@@ -259,13 +289,16 @@ class Redactor:
                 redacted.append((name, _REDACTED_TEXT))
         return redacted
 
-    def _redact_attribute(self, attribute: re.Match[str], kept_attributes: frozenset[str]) -> str:
+    def _redact_attribute(
+        self, attribute: re.Match[str], kept_attributes: frozenset[str], element_names: list[str]
+    ) -> str:
         """
         Redact an XML attribute unless it is allowed or declares a namespace.
 
         Args:
             attribute (re.Match[str]): Matched attribute and its lexical components
             kept_attributes (frozenset[str]): Local names whose values may be retained
+            element_names (list[str]): Containing element names, including ancestors
 
         Returns:
             str: Attribute with its original quoting and a redacted or masked value
@@ -279,16 +312,40 @@ class Redactor:
             return attribute.group(0)
 
         if local_name not in kept_attributes:
-            value = _REDACTED_TEXT
+            value = (
+                attribute.group('value')
+                if self._is_short_integer(unescape(attribute.group('value')), [*element_names, local_name])
+                else _REDACTED_TEXT
+            )
+        elif local_name in ('id', 'parentID', 'refID'):
+            original = unescape(attribute.group('value'))
+            value = escape(self._mask_object_id(original), quote=True)
         elif local_name == 'importUri':
-            value = self._mask_url(attribute.group('value'))
+            value = escape(self._mask_url(unescape(attribute.group('value'))), quote=True)
         else:
             value = self._mask_identifiers(attribute.group('value'))
         return f'{name}{attribute.group("equals")}{attribute.group("quote")}{value}{attribute.group("quote")}'
 
+    @staticmethod
+    def _is_short_integer(value: str, names: list[str]) -> bool:
+        """
+        Check whether an unknown XML value qualifies for the diagnostic integer exception.
+
+        Args:
+            value (str): Decoded XML value
+            names (list[str]): Field and ancestor local names
+
+        Returns:
+            bool: Whether the value can be retained
+        """
+
+        return _SHORT_INTEGER_PATTERN.fullmatch(value.strip()) is not None and all(
+            _SENSITIVE_NAME_PATTERN.search(name) is None for name in names
+        )
+
     def _mask_url(self, text: str) -> str:
         """
-        Replace URL addresses and identifiers, and redact non-ASCII path segments that may contain titles.
+        Replace resource URL path segments and query values using the same aliases as object IDs.
 
         Args:
             text (str): Text containing a resource URL
@@ -299,14 +356,36 @@ class Redactor:
 
         stripped = text.strip()
         parts = urlsplit(stripped)
-        if parts.scheme == '' or parts.netloc == '':
-            return self._mask_identifiers(text)
-        segments: list[str] = []
-        for segment in parts.path.split('/'):
-            is_non_ascii = segment.isascii() is False or unquote(segment).isascii() is False
-            segments.append(_REDACTED_TEXT if is_non_ascii is True else segment)
-        masked = urlunsplit((parts.scheme, parts.netloc, '/'.join(segments), parts.query, parts.fragment))
-        return text.replace(stripped, self._mask_identifiers(masked))
+        segments = [
+            quote(self._mask_object_id(unquote(segment)), safe='') if segment else ''
+            for segment in parts.path.split('/')
+        ]
+        query = urlencode(
+            [
+                (self._mask_identifiers(name), self._mask_object_id(value))
+                for name, value in parse_qsl(parts.query, keep_blank_values=True)
+            ]
+        )
+        # User information and fragments are not required to inspect a resource's format
+        authority = self._mask_identifiers(parts.netloc.rsplit('@', 1)[-1])
+        masked = urlunsplit((parts.scheme, authority, '/'.join(segments), query, ''))
+        return text.replace(stripped, masked)
+
+    def _mask_object_id(self, value: str) -> str:
+        """
+        Replace an identifier while retaining query structure and the standard root and no-parent values.
+
+        Args:
+            value (str): Decoded object ID, URL path segment, or query value
+
+        Returns:
+            str: Consistent synthetic identifier
+        """
+
+        if value in ('0', '-1'):
+            return value
+        # Query-bearing IDs share both their full replacement and their component aliases with resource URLs
+        return self._replace('object', value, lambda n: self._mask_url(value) if '?' in value else f'object-{n}')
 
     def _mask_identifiers(self, text: str) -> str:
         """
@@ -360,7 +439,7 @@ class Redactor:
         """
 
         # Reuse replacements for identical values and number each category separately
-        key = f'{category}:{original.lower()}'
+        key = f'{category}:{original if category == "object" else original.lower()}'
         if key not in self._replacements:
             self._counts[category] = self._counts.get(category, 0) + 1
             self._replacements[key] = make(self._counts[category])
@@ -423,18 +502,37 @@ async def dump_media_server(
     # Browse from the root and dump listings from folders containing recordings
     ## Record each recording's folder and position so it can be fetched individually from the listing
     recordings: list[tuple[Recording, str, int]] = []
-    pending_containers = ['0']
+    # Folders to list, with the starting index of the next page to fetch
+    pending_containers: list[tuple[str, int]] = [('0', 0)]
     browse_index = 0
     while len(pending_containers) > 0 and len(recordings) < max_recordings and browse_index < 20:
-        container_id = pending_containers.pop(0)
-        result = await server.browse(container_id, start=0, count=max_recordings)
+        container_id, start = pending_containers.pop(0)
         browse_index += 1
+        # Some recorders refuse to list protected folders until the PC is authorized; record the
+        # error and keep dumping the remaining folders instead of aborting the whole diagnostic
+        try:
+            result = await server.browse(container_id, start=start, count=max_recordings)
+        except DLNAError as ex:
+            write(f'browse-{browse_index:02d}.txt', f'Browse failed: {ex}\n', f'Folder {browse_index} listing failed')
+            continue
         write_xml(f'browse-{browse_index:02d}.xml', result.raw_didl, 'didl', f'Folder {browse_index} listing')
-        for position, item in enumerate(result.objects):
+        has_recording = False
+        for offset, item in enumerate(result.objects):
             if isinstance(item, Container):
-                pending_containers.append(item.id)
-            elif len(recordings) < max_recordings:
-                recordings.append((item, container_id, position))
+                pending_containers.append((item.id, 0))
+            # Live channels carry no recording media, so they would only crowd recordings out of the dump
+            elif item.upnp_class.startswith('object.item.videoItem.videoBroadcast'):
+                continue
+            else:
+                has_recording = True
+                if len(recordings) < max_recordings:
+                    # Keep the position within the whole folder so the recording can be fetched individually
+                    recordings.append((item, container_id, start + offset))
+        # Recordings may follow a full page without any, such as one filled with live channels
+        ## Queue the next page after the folders already found, since tuner folders can list hundreds of
+        ## channels that would otherwise use up the request limit before the recording folders are reached
+        if has_recording is False and len(result.objects) > 0 and result.number_returned == max_recordings:
+            pending_containers.append((container_id, start + result.number_returned))
 
     # Recording metadata and HEAD responses for original-format resources
     is_listing_richer = server.profile.resolve_has_listing_only_metadata()

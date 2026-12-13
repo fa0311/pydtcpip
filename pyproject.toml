@@ -1,6 +1,6 @@
 [project]
 name = "pydtcpip"
-version = "0.1.0"
+version = "1.0.3"
 description = "Unofficial Python implementation of DTCP-IP with DLNA/UPnP support, an async API, and a CLI for streaming and transferring recordings"
 readme = "Readme.md"
 license = "MIT"
@@ -33,6 +33,7 @@ dependencies = [
     "pydantic>=2.14.3",
     "pydantic-settings>=2.16.2",
     "rich>=15.0.0",
+    "textual>=8.2.8",
     "typer>=0.29.1",
 ]
 
@@ -44,6 +45,10 @@ dev = [
     "ruff>=0.17.4,<1.0.0",
     "taskipy>=1.14.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/tsukumijima/pydtcpip"
+Source = "https://github.com/tsukumijima/pydtcpip"
 
 [project.scripts]
 pydtcpip = "pydtcpip.__main__:app"
@@ -77,8 +82,10 @@ indent-width = 4
 target-version = "py313"
 
 [tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
 # Enable flake8, pycodestyle, pyupgrade, isort, and Ruff rules
-select = ["F", "E", "W", "UP", "I", "RUF"]
+select = ["F", "E", "W", "UP", "I", "RUF", "PLW1514"]
 ignore = [
     "E501",    # Allow lines longer than the limit
     "RUF001",  # Allow ambiguous Unicode characters in strings

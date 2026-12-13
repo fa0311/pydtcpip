@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+from xml.dom import minidom
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
@@ -177,25 +178,30 @@ class DubbingReceiver:
 
         self._http_session = aiohttp.ClientSession()
         self._runner = web.AppRunner(application, access_log=_LOGGER)
-        await self._runner.setup()
-        site = web.TCPSite(self._runner, self.interface, self.port)
-        await site.start()
+        try:
+            await self._runner.setup()
+            site = web.TCPSite(self._runner, self.interface, self.port)
+            await site.start()
 
-        # Advertise the OS-assigned port when the requested listening port was 0
-        if self.port == 0:
-            server = site._server  # pyright: ignore[reportPrivateUsage]
-            if isinstance(server, asyncio.Server) and len(server.sockets) > 0:
-                self.port = int(server.sockets[0].getsockname()[1])
+            # Advertise the OS-assigned port when the requested listening port was 0
+            if self.port == 0:
+                server = site._server  # pyright: ignore[reportPrivateUsage]
+                if isinstance(server, asyncio.Server) and len(server.sockets) > 0:
+                    self.port = int(server.sockets[0].getsockname()[1])
 
-        self._advertiser = SSDPAdvertiser(
-            interface=self.interface,
-            location=f'{self.base_url}/description.xml',
-            udn=self.udn,
-            targets=(MEDIA_SERVER_DEVICE_TYPE, _CONTENT_DIRECTORY, _CONNECTION_MANAGER),
-            allowed_senders=self.allowed_sources,
-            server='Python UPnP/1.0 pydtcpip/1.0',
-        )
-        await self._advertiser.start()
+            self._advertiser = SSDPAdvertiser(
+                interface=self.interface,
+                location=f'{self.base_url}/description.xml',
+                udn=self.udn,
+                targets=(MEDIA_SERVER_DEVICE_TYPE, _CONTENT_DIRECTORY, _CONNECTION_MANAGER),
+                allowed_senders=self.allowed_sources,
+                server='Python UPnP/1.0 pydtcpip/1.0',
+            )
+            await self._advertiser.start()
+        except BaseException:
+            # Startup may fail after HTTP begins listening; release every acquired resource before retrying
+            await self.stop()
+            raise
         _LOGGER.info(
             f'Listening for incoming transfers: {self.name} ({self.base_url}), '
             f'sources: {", ".join(sorted(self.allowed_sources)) if self.allowed_sources is not None else "any"}'
@@ -535,9 +541,33 @@ class DubbingReceiver:
             for parsed in parse_didl(ET.tostring(root, encoding='unicode'), GENERIC)
             if isinstance(parsed, Recording)
         ]
+        # Keep the sender's original IDs, URLs and metadata before assigning receiver-local values
+        recordings[0] = recordings[0].model_copy(update={'source_xml': arguments['Elements']})
         self._items[item_id] = _UploadItem(item_id, item, recordings[0])
         self._update_id += 1
-        return {'ObjectID': item_id, 'Result': ET.tostring(root, encoding='unicode')}
+        # Preserve the sender's namespace prefixes without changing ElementTree's global namespace registry
+        document = minidom.parseString(arguments['Elements'])
+        response_root = document.documentElement
+        assert response_root is not None
+        # Match the direct children validated above, not same-named descendants inside vendor extensions
+        response_item = next(
+            child
+            for child in response_root.childNodes
+            if isinstance(child, minidom.Element) and child.namespaceURI == DIDL_NAMESPACE and child.localName == 'item'
+        )
+        response_item.setAttribute('id', item_id)
+        response_item.setAttribute('parentID', '0')
+        response_resource = next(
+            child
+            for child in response_item.childNodes
+            if isinstance(child, minidom.Element) and child.namespaceURI == DIDL_NAMESPACE and child.localName == 'res'
+        )
+        response_resource.setAttribute('importUri', f'{base_url}/upload/{item_id}')
+        while response_resource.firstChild is not None:
+            response_resource.removeChild(response_resource.firstChild)
+        result_xml = response_root.toxml()
+        document.unlink()
+        return {'ObjectID': item_id, 'Result': result_xml}
 
     async def _handle_upload_expect(self, request: web.Request) -> web.StreamResponse | None:
         """

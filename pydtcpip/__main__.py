@@ -1,15 +1,15 @@
 """CLI for discovering devices and recordings, streaming, Move, incoming transfers, and response dumps."""
 
 import asyncio
+import json
 import logging
 import os
 import sys
 from collections.abc import Coroutine
+from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Annotated
 
-import aiohttp
 import typer
 from pydantic import ValidationError
 from rich.console import Console
@@ -50,7 +50,33 @@ from pydtcpip.events import (
     TransferReceived,
     TransferStarted,
 )
-from pydtcpip.models import Container, MoveResumeState, ProtectionValue, Recording, Resource, TimeRange
+from pydtcpip.metadata import MetadataSidecar
+from pydtcpip.models import (
+    Container,
+    MetadataQuery,
+    MoveResumeState,
+    ProtectionValue,
+    Recording,
+    RecordingMetadata,
+    Resource,
+    TimeRange,
+)
+from pydtcpip.operations import (
+    ResourceSelectionError,
+    collect_move_metadata,
+    existing_move_outputs,
+    is_broadcast,
+    is_protected,
+    load_resume_sidecar,
+    load_resume_state,
+    query_copy_count,
+    resume_state_path,
+    run_move,
+    run_resume,
+    sanitize_title,
+    select_resource,
+)
+from pydtcpip.operations import save_resume_state as save_move_resume_state
 from pydtcpip.receiver import DubbingReceiver
 from pydtcpip.sinks import FileSink
 from pydtcpip.store import DeviceStore
@@ -148,38 +174,6 @@ def _load_credentials(path: Path | None) -> DeviceCredentials:
         raise typer.Exit(1) from ex
 
 
-def _write_private_file(path: Path, data: bytes) -> None:
-    """
-    Replace a file after writing it with owner-only read and write permissions.
-
-    Args:
-        path (Path): Destination file
-        data (bytes): Contents to persist
-    """
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as file:
-        os.chmod(file.name, 0o600)
-        file.write(data)
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(file.name, path)
-
-
-def _resume_state_path(output: Path) -> Path:
-    """
-    Derive the resume-state path for a Move destination.
-
-    Args:
-        output (Path): Recording destination
-
-    Returns:
-        Path: Adjacent resume-state file
-    """
-
-    return output.with_name(f'{output.name}.pydtcpip-resume.json')
-
-
 def _dubbing_output_path(directory: Path, recording: Recording) -> Path:
     """
     Choose the incoming recording destination from the item ID prefix and title.
@@ -192,10 +186,7 @@ def _dubbing_output_path(directory: Path, recording: Recording) -> Path:
         Path: Destination for the recording
     """
 
-    title = recording.title.translate(str.maketrans(dict.fromkeys('/\\:*?"<>|\r\n\t', '_')))
-    # Truncate long titles, including Japanese titles, so the filename stays under 255 bytes
-    title = title.encode('utf-8')[:200].decode('utf-8', errors='ignore').rstrip(' .') or 'recording'
-    return directory / f'{recording.id[:8]}-{title}.m2ts'
+    return directory / f'{recording.id[:8]}-{sanitize_title(recording.title)}.m2ts'
 
 
 def _format_protection(value: ProtectionValue[int] | ProtectionValue[bool]) -> str:
@@ -290,7 +281,7 @@ async def _select_server(dlna: DLNAClient, location: str | None) -> MediaServer:
             server.description.friendly_name,
             server.description.manufacturer,
             server.description.model_name,
-            server.profile.name,
+            f'{server.profile.name} (unverified)' if server.profile.is_unverified else server.profile.name,
         )
     console.print(table)
     choice = IntPrompt.ask(
@@ -320,7 +311,7 @@ async def _select_recording(server: MediaServer, object_id: str | None) -> Recor
         # Some families provide fields only in listings (e.g. network and service IDs on REGZA TVs)
         # Find the recording in its parent listing to include those fields in the saved program metadata
         ## Large folders can take tens of seconds to list, so skip this for other families
-        if server.profile.resolve_has_listing_only_metadata() is False:
+        if server.profile.resolve_has_listing_only_metadata(item) is False:
             return item
         try:
             with console.status('Fetching recording information...'):
@@ -339,8 +330,16 @@ async def _select_recording(server: MediaServer, object_id: str | None) -> Recor
     # Enter selected folders until a recording is selected
     container_id = '0'
     while True:
-        with console.status('Fetching listing...'):
-            objects = await server.browse_all(container_id)
+        try:
+            with console.status('Fetching listing...'):
+                objects = await server.browse_all(container_id)
+        except DLNAError as ex:
+            # A recorder may refuse to list a protected folder until the PC is authorized
+            console.print(f'[yellow]Could not list this folder: {ex}[/yellow]')
+            if container_id == '0':
+                raise typer.Exit(1) from ex
+            container_id = '0'
+            continue
         if len(objects) == 0:
             console.print('[yellow]This folder is empty.[/yellow]')
             container_id = '0'
@@ -357,10 +356,10 @@ async def _select_recording(server: MediaServer, object_id: str | None) -> Recor
             else:
                 table.add_row(
                     str(index),
-                    'Channel' if _is_broadcast(item) is True else 'Recording',
+                    'Channel' if is_broadcast(item) is True else 'Recording',
                     item.title,
                     item.date or '',
-                    _format_protection(item.protection.remaining_copy_count),
+                    _format_recording_copy_count(item),
                 )
         console.print(table)
         choice = IntPrompt.ask('Number', console=console, choices=[str(index) for index in range(1, len(objects) + 1)])
@@ -370,45 +369,63 @@ async def _select_recording(server: MediaServer, object_id: str | None) -> Recor
         container_id = selected.id
 
 
-def _is_broadcast(recording: Recording) -> bool:
+def _choose_resource(recording: Recording, *, for_move: bool = False, resource_index: int | None = None) -> Resource:
     """
-    Determine whether an item is a live channel rather than a recording.
-
-    Args:
-        recording (Recording): Item to inspect
-
-    Returns:
-        bool: True for a live channel
-    """
-
-    # DBR-Z620 lists live channels as videoBroadcast items in the LIVE_TUNER folder
-    return recording.upnp_class.startswith('object.item.videoItem.videoBroadcast')
-
-
-def _choose_resource(recording: Recording) -> Resource:
-    """
-    Select an original-format resource for lossless transfer.
+    Select the stored recording by default, or an explicitly requested resource.
 
     Args:
         recording (Recording): Recording whose resources are inspected
+        for_move (bool): Select the original-quality Move endpoint instead of the streaming endpoint
+        resource_index (int | None): One-based resource number from info, or None for the default selection
 
     Returns:
         Resource: Selected DTCP-IP resource
     """
 
-    resource = recording.original_resource
-    if resource is None:
-        console.print('[red]This recording has no DTCP-IP-protected resource in its original format.[/red]')
-        raise typer.Exit(1)
+    try:
+        resource = select_resource(recording, for_move=for_move, resource_index=resource_index)
+    except ResourceSelectionError as ex:
+        console.print(f'[red]{ex}[/red]')
+        raise typer.Exit(1) from ex
+    if resource.is_original_quality is None:
+        console.print(
+            '[yellow]The recorder does not identify whether the selected resource is the original recording.[/yellow]'
+        )
     return resource
 
 
-def _print_recording(recording: Recording) -> None:
+def _format_recording_copy_count(recording: Recording) -> str:
+    """
+    Show normalized copies or the original value when its counting convention is unknown.
+
+    Args:
+        recording (Recording): Recording to display
+
+    Returns:
+        str: Copy count with any unresolved counting convention
+    """
+
+    count = recording.protection.remaining_copy_count
+    if count.status == 'known':
+        return _format_protection(count)
+    original = recording.original_move_resource
+    for reported in recording.protection.reported_copy_counts:
+        if reported.resource_url is not None and (original is None or reported.resource_url != original.url):
+            continue
+        if reported.is_unlimited is True:
+            return 'Unlimited (device report)'
+        if reported.value is not None:
+            return f'Unknown (device reports {reported.raw_value})'
+    return _format_protection(count)
+
+
+def _print_recording(recording: Recording, device_declarations: dict[str, str] | None = None) -> None:
     """
     Display recording metadata and protection information.
 
     Args:
         recording (Recording): Recording to display
+        device_declarations (dict[str, str] | None): Declarations from the UPnP device description
     """
 
     table = Table(title=recording.title, show_header=False)
@@ -418,31 +435,164 @@ def _print_recording(recording: Recording) -> None:
     table.add_row('Date', recording.date or 'Not reported by device')
     table.add_row('Duration', recording.duration or 'Not reported by device')
     table.add_row('Channel', recording.channel_name or 'Not reported by device')
+    if recording.description:
+        table.add_row('Description', recording.description)
+    if recording.long_description:
+        table.add_row('Program details', recording.long_description)
+    if recording.genres:
+        table.add_row('Genres', ', '.join(recording.genres))
+    if recording.scheduled_start_time is not None:
+        table.add_row('Scheduled start', recording.scheduled_start_time)
+    if recording.scheduled_end_time is not None:
+        table.add_row('Scheduled end', recording.scheduled_end_time)
+    if recording.channel_number is not None:
+        table.add_row('Channel number', recording.channel_number)
+    if recording.write_status is not None:
+        table.add_row('Write status', recording.write_status)
+    for label, values in (
+        ('Parental rating', recording.ratings),
+        ('Video components', recording.video_components),
+        ('Audio components', recording.audio_components),
+        ('Broadcast information', recording.broadcast_metadata),
+        ('Device metadata', recording.vendor_metadata),
+    ):
+        for value in values:
+            attributes = ', '.join(f'{name.rpartition("}")[2]}={text}' for name, text in value.attributes.items())
+            text = value.value + (f' ({attributes})' if attributes else '')
+            field = value.name.rpartition('}')[2]
+            table.add_row(f'{label} ({field})', text)
+    table.add_row('Copies remaining (recording metadata)', _format_recording_copy_count(recording))
     table.add_row(
-        'Copies remaining (recording metadata)', _format_protection(recording.protection.remaining_copy_count)
+        'Selected resource Move support (protocolInfo)', _format_protection(recording.protection.is_move_supported)
     )
-    table.add_row('Move support (protocolInfo)', _format_protection(recording.protection.is_move_supported))
     table.add_row('Transfer copy control', 'Available after transfer starts')
+    for count in recording.protection.reported_copy_counts:
+        convention = 'Final Move convention unknown'
+        if count.is_unlimited is True:
+            convention = 'Reported as unlimited'
+        elif count.includes_final_move is not None:
+            convention = 'Includes final Move' if count.includes_final_move else 'Excludes final Move'
+        table.add_row(f'Reported count ({count.field_name.rpartition("}")[2]})', f'{count.raw_value} ({convention})')
     for index, resource in enumerate(recording.resources, start=1):
-        converted = {True: 'Converted', False: 'Original format', None: 'Unknown'}[resource.protocol_info.is_converted]
-        # Profile names can use DLNA.ORG_PN, DLPA.JP_PN, or a vendor namespace such as TOSHIBA.CO.JP_PN
-        profile_name = next(
-            (value for name, value in resource.protocol_info.parameters.items() if name.endswith('_PN')), ''
-        )
-        table.add_row(f'Resource {index}', f'{converted} {profile_name}')
+        quality = {True: 'Original recording', False: 'Converted or mobile version', None: 'Quality unknown'}[
+            resource.is_original_quality
+        ]
+        table.add_row(f'Resource {index}', Text(resource.quality_label))
+        table.add_row(f'Resource {index}: Recording version', quality)
+        # Keep all advertised profile identifiers; different namespaces can describe the same URL
+        for name, value in resource.protocol_info.parameters.items():
+            if name.endswith('_PN'):
+                table.add_row(f'Resource {index}: {name}', Text(value))
+        uses: list[str] = []
+        if resource == recording.original_resource:
+            uses.append('Streaming')
+        if resource == recording.original_move_resource:
+            uses.append('Move')
+        if uses:
+            table.add_row(f'Resource {index}: Default selection', ', '.join(uses))
+        if resource.variant is not None and resource.variant.is_move_only is True:
+            table.add_row(f'Resource {index}: Transfer use', 'Move only')
+        for label, value in (
+            ('Duration', resource.duration),
+            ('Audio channels', resource.audio_channels),
+            ('Audio sample frequency (Hz)', resource.sample_frequency),
+            ('Audio bits per sample', resource.bits_per_sample),
+            ('Usage information', resource.attributes.get('usageInfo')),
+            ('HTTP size (bytes)', resource.size),
+            ('Content size (bytes)', resource.cleartext_size),
+        ):
+            if value is not None:
+                table.add_row(f'Resource {index}: {label}', Text(str(value)))
     console.print(table)
+    if device_declarations:
+        capabilities = {name: value for name, value in device_declarations.items() if name.endswith('CAP')}
+        if capabilities:
+            table = Table(title='Device capabilities (UPnP device description)', show_header=False)
+            table.add_column('Declaration')
+            table.add_column('Value')
+            for name, value in capabilities.items():
+                table.add_row(Text(name.rpartition('}')[2]), Text(value))
+            console.print(table)
+            console.print('These device-wide declarations do not establish Move permission for this recording.')
+
+
+def _print_additional_metadata(metadata: RecordingMetadata) -> None:
+    """
+    Display optional metadata and acquisition failures alongside recording details.
+
+    Args:
+        metadata (RecordingMetadata): Metadata collected for the selected recording
+    """
+
+    chapters = metadata.chapters
+    if chapters.status == 'known':
+        table = Table(title='Chapters (device behavior unverified)')
+        table.add_column('Position (ms)')
+        table.add_column('Timing')
+        for chapter in chapters.chapters:
+            timing = 'Estimated' if chapter.is_estimated else 'Device-provided'
+            if chapter.position_ms is None:
+                timing = f'Time unavailable; source position {chapter.source_position}'
+            table.add_row(str(chapter.position_ms) if chapter.position_ms is not None else 'Unknown', timing)
+        console.print(table)
+    for query in metadata.queries:
+        if query.status == 'failed':
+            console.print(f'[yellow]Could not retrieve {query.name}: {query.error}[/yellow]')
+        elif query.status == 'known' and query.data:
+            table = Table(title=query.name.replace('_', ' ').title(), show_header=False)
+            table.add_column('Field')
+            table.add_column('Value')
+            # Show selected recording fields; complete response documents remain in the JSON archive
+            selected = query.data.get('recording')
+            items = [selected] if isinstance(selected, dict) else query.data.get('items', [query.data])
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    fields = item.get('fields')
+                    if isinstance(fields, list):
+                        for field in fields:
+                            if isinstance(field, dict):
+                                name = str(field.get('name', '')).rpartition('}')[2]
+                                table.add_row(name, Text(str(field.get('value', ''))))
+                    else:
+                        for name, value in item.items():
+                            text = (
+                                json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict)) else str(value)
+                            )
+                            table.add_row(name, Text(text))
+            console.print(table)
 
 
 class ProgressReporter:
     """Report transfer events through a Rich progress bar and logs."""
 
-    def __init__(self, progress: Progress, description: str) -> None:
+    def __init__(self, progress: Progress, description: str, sidecar: MetadataSidecar | None = None) -> None:
+        """
+        Attach progress reporting and optional metadata persistence to a transfer.
+
+        Args:
+            progress (Progress): Progress display
+            description (str): Label for the transfer
+            sidecar (MetadataSidecar | None): Metadata archive associated with the transfer
+        """
+
         self._progress = progress
         self._description = description
+        self._sidecar = sidecar
         # Keep each transfer's task and byte counter separate in the long-running receiver
         self._tasks: dict[str, tuple[TaskID, bool]] = {}
 
     def __call__(self, event: TransferEvent) -> None:
+        """
+        Save relevant metadata and update the transfer display.
+
+        Args:
+            event (TransferEvent): Transfer or authentication event
+        """
+
+        if self._sidecar is not None:
+            self._sidecar.on_event(event)
         if isinstance(event, AuthenticationStarted):
             _LOGGER.info(
                 f'Starting mutual authentication: {event.host}:{event.port}'
@@ -520,21 +670,6 @@ def _new_progress() -> Progress:
     )
 
 
-def _save_resume_state(path: Path, state: MoveResumeState | None) -> None:
-    """
-    Save Move resume state with owner-only read permission, or delete it when the Move completes.
-
-    Args:
-        path (Path): Resume-state file
-        state (MoveResumeState | None): State to save, or None to remove the file
-    """
-
-    if state is None:
-        path.unlink(missing_ok=True)
-        return
-    _write_private_file(path, state.model_dump_json().encode('utf-8'))
-
-
 def _print_commitment_rejected(error: MoveCommitmentRejectedError, output: Path) -> None:
     """
     Explain what happened to received data when the source rejects finalization.
@@ -604,7 +739,7 @@ def main_options(
 
 @app.command()
 def discover(
-    timeout: Annotated[float, typer.Option(help='Seconds to wait for discovery responses')] = 3.0,
+    timeout: Annotated[float, typer.Option(help='Seconds to wait for discovery responses and announcements')] = 3.0,
     verbose: VerboseOption = False,
 ) -> None:
     """Find and list recorders (DLNA media servers) on your home network."""
@@ -629,7 +764,7 @@ def discover(
                 server.description.friendly_name,
                 server.description.manufacturer,
                 server.description.model_name,
-                server.profile.name,
+                f'{server.profile.name} (unverified)' if server.profile.is_unverified else server.profile.name,
                 server.description.location,
             )
         console.print(table)
@@ -641,9 +776,15 @@ def discover(
 def info(
     server: ServerOption = None,
     object_id: Annotated[str | None, typer.Option('--id', help='Recording ID')] = None,
+    additional: Annotated[
+        bool, typer.Option('--additional/--basic', help='Query optional chapters and recording details')
+    ] = True,
+    json_output: Annotated[
+        bool, typer.Option('--json', help='Write complete metadata as JSON to standard output')
+    ] = False,
     verbose: VerboseOption = False,
 ) -> None:
-    """Show recording details and protection information available from the listing."""
+    """Show recording metadata, with optional additional chapter queries."""
 
     _setup_logging(verbose)
 
@@ -651,9 +792,258 @@ def info(
         async with DLNAClient() as dlna:
             media_server = await _select_server(dlna, server)
             recording = await _select_recording(media_server, object_id)
-            _print_recording(recording)
+            with console.status('Fetching recording metadata...'):
+                metadata = await media_server.collect_metadata(recording, additional=additional)
+            if json_output is True:
+                print(metadata.model_dump_json(indent=2))
+            else:
+                profile_label = media_server.profile.name
+                if media_server.profile.is_unverified is True:
+                    profile_label += ' (device behavior unverified)'
+                console.print(f'Profile: {profile_label}')
+                _print_recording(recording, metadata.device_declarations)
+                _print_additional_metadata(metadata)
 
     _execute(main())
+
+
+@app.command()
+def move(
+    output: Annotated[Path, typer.Argument(help='Output file')],
+    url: Annotated[
+        str | None, typer.Option('--url', help='Resource URL (select a recorder and recording if omitted)')
+    ] = None,
+    server: ServerOption = None,
+    object_id: Annotated[str | None, typer.Option('--id', help='Recording ID')] = None,
+    resource_index: Annotated[
+        int | None, typer.Option('--resource', min=1, help='Resource number shown by info (default: stored recording)')
+    ] = None,
+    is_confirmed: Annotated[
+        bool, typer.Option('--yes', '-y', help='Skip confirmation before consuming a copy')
+    ] = False,
+    credentials: CredentialsOption = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """
+    Save a complete recording with GET Move, consuming one copy on the source.
+    If only the final Move remains or copying is prohibited, the source recording is deleted permanently.
+    """
+
+    _setup_logging(verbose)
+    if url is not None and resource_index is not None:
+        raise typer.BadParameter('Use --resource with a recorder and recording, or supply a URL, separately.')
+    device_credentials = _load_credentials(credentials)
+    resume_path = resume_state_path(output)
+    if existing_move_outputs(output):
+        console.print(
+            f'[red]The output, metadata sidecar, or previous Move resume state already exists: {output}[/red]'
+        )
+        raise typer.Exit(1)
+
+    async def main() -> None:
+        media_server: MediaServer | None = None
+        async with (
+            DLNAClient() as dlna,
+            DTCPClient(
+                device_credentials, srm=_device_store.load_srm(), on_srm_update=_device_store.save_srm
+            ) as client,
+        ):
+            target: Resource | str
+            recording: Recording | None = None
+            if url is not None:
+                target = url
+            else:
+                media_server = await _select_server(dlna, server)
+                recording = await _select_recording(media_server, object_id)
+                if is_broadcast(recording) is True:
+                    console.print(f'[red]{recording.title} is a live channel and cannot be moved.[/red]')
+                    raise typer.Exit(1)
+                if is_protected(recording) is True:
+                    console.print(
+                        Text(
+                            f'{recording.title} is protected on the source. Release the protection on the source '
+                            'before moving it.',
+                            style='red',
+                        )
+                    )
+                    raise typer.Exit(1)
+                target = _choose_resource(recording, for_move=True, resource_index=resource_index)
+
+            # Show the recording and copy count with its acquisition status before asking for confirmation
+            remaining = None
+            if recording is not None and isinstance(target, Resource):
+                _print_recording(recording, media_server.description.extensions if media_server is not None else None)
+                console.print(f'Selected resource: {recording.resources.index(target) + 1}')
+                remaining = recording.copy_count_for(target)
+                console.print(f'Copies remaining for selected resource: {_format_protection(remaining)}')
+            else:
+                console.print(
+                    f'Recording: {target} (a URL was supplied, so the title and copy count were not retrieved)'
+                )
+            if remaining is not None and remaining.status == 'known' and remaining.value is not None:
+                # The count excludes the final Move, so zero means only that Move remains
+                if remaining.value == 0:
+                    console.print(
+                        '[bold red]Only the final Move remains. Moving will delete the source recording.[/bold red]'
+                    )
+            else:
+                console.print(
+                    '[bold yellow]The remaining copy count is unavailable. '
+                    'Moving will delete the source recording if only the final Move remains or copying is prohibited.[/bold yellow]'
+                )
+            if is_confirmed is False and sys.stdin.isatty() is True:
+                if (
+                    Confirm.ask(
+                        'Move this recording and consume one copy on the source?', console=console, default=False
+                    )
+                    is False
+                ):
+                    raise typer.Exit(1)
+
+            # Query and persist optional metadata before the source can delete the recording
+            sidecar: MetadataSidecar | None = None
+            if recording is not None and media_server is not None:
+                with console.status('Fetching recording metadata...'):
+                    metadata, sidecar = await collect_move_metadata(media_server, recording, output)
+                _print_additional_metadata(metadata)
+
+            try:
+                with _new_progress() as progress:
+                    written = await run_move(
+                        client,
+                        target,
+                        output,
+                        media_server=media_server,
+                        sidecar=sidecar,
+                        on_event=ProgressReporter(progress, 'Move'),
+                    )
+            except MoveCommitmentRejectedError as ex:
+                _print_commitment_rejected(ex, output)
+                raise typer.Exit(1) from ex
+            console.print(f'Move completed: {output} ({written} bytes)')
+
+            # Query the source again and show when its copy count reflects the Move
+            if media_server is not None and recording is not None and remaining is not None:
+                await _requery_copy_count(
+                    media_server,
+                    recording,
+                    remaining,
+                    resource_url=target.url if isinstance(target, Resource) else None,
+                )
+
+    _execute(main(), resume_path=resume_path)
+
+
+async def _requery_copy_count(
+    media_server: MediaServer,
+    recording: Recording,
+    before: ProtectionValue[int],
+    *,
+    resource_url: str | None = None,
+) -> None:
+    """
+    Query and display the source copy count alongside its value before the Move.
+    DBR-Z620 updates the count about a minute after completion, so poll until it changes.
+
+    Args:
+        media_server (MediaServer): Source recorder
+        recording (Recording): Moved recording
+        before (ProtectionValue[int]): Copy count obtained before the Move
+        resource_url (str | None): Selected resource URL, or None to query the default Move resource
+    """
+
+    if before.status != 'known':
+        return
+    with console.status('Checking the remaining copy count on the source...'):
+        for _ in range(_COPY_COUNT_REQUERY_ATTEMPTS):
+            await asyncio.sleep(_COPY_COUNT_REQUERY_INTERVAL)
+            try:
+                after = await query_copy_count(media_server, recording, resource_url)
+            except DLNAError:
+                # A recording with no copies remaining is deleted from the source and cannot be queried
+                console.print('Could not query the source recording; it may have been deleted.')
+                return
+            if after is None:
+                return
+            if (after.status, after.value) != (before.status, before.value):
+                console.print(f'Source copies remaining: {_format_protection(before)} -> {_format_protection(after)}')
+                return
+    console.print(f'The source still reports {_format_protection(before)} copies remaining; its update may be delayed.')
+
+
+@app.command()
+def resume(
+    output: Annotated[Path, typer.Argument(help='Move output file')],
+    credentials: CredentialsOption = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """Resume finalization of a Move whose response was lost, without receiving the recording again."""
+
+    _setup_logging(verbose)
+    device_credentials = _load_credentials(credentials)
+    resume_path = resume_state_path(output)
+    if resume_path.exists() is False:
+        console.print(f'[red]Move resume state not found: {resume_path}[/red]')
+        raise typer.Exit(1)
+    try:
+        resume_state = load_resume_state(output)
+    except (ValidationError, OSError) as ex:
+        console.print(f'[red]Could not load Move resume state: {resume_path} ({ex})[/red]')
+        raise typer.Exit(1) from ex
+    sidecar = load_resume_sidecar(output)
+
+    async def main() -> None:
+        async with DTCPClient(
+            device_credentials, srm=_device_store.load_srm(), on_srm_update=_device_store.save_srm
+        ) as client:
+            try:
+                with _new_progress() as progress:
+                    written = await run_resume(
+                        client, output, resume_state, sidecar=sidecar, on_event=ProgressReporter(progress, 'Move')
+                    )
+            except MoveCommitmentRejectedError as ex:
+                _print_commitment_rejected(ex, output)
+                raise typer.Exit(1) from ex
+        console.print(f'Move completed: {output} ({written} bytes)')
+
+    _execute(main(), resume_path=resume_path)
+
+
+@app.command()
+def tui(
+    output_dir: Annotated[
+        Path | None,
+        typer.Argument(help='Directory for saved recordings (defaults to the current directory)'),
+    ] = None,
+) -> None:
+    """
+    Browse recorders and queue recordings for Move.
+    If a Move is refused at the start, you can save an original-quality stream when available.
+    """
+
+    directory = (output_dir if output_dir is not None else Path.cwd()).expanduser()
+    if directory.is_dir() is False:
+        console.print(f'[red]Output directory not found: {directory}[/red]')
+        raise typer.Exit(1)
+    if sys.stdin.isatty() is False or sys.stdout.isatty() is False:
+        console.print('[red]The interactive interface requires a terminal. Use discover, info and move instead.[/red]')
+        raise typer.Exit(1)
+    # Import the interface only when it starts so other commands do not load Textual
+    from pydtcpip.tui import run
+
+    interface = _search_settings['interface']
+    port = _search_settings['port']
+    outputs = run(
+        _device_store,
+        interface=interface if isinstance(interface, str) else None,
+        search_port=port if isinstance(port, int) else 0,
+        directory=directory,
+    )
+    for output in outputs:
+        console.print(
+            f'[yellow]A Move still requires finalization. Once connectivity is restored, run '
+            f'`pydtcpip resume {output}`.[/yellow]'
+        )
 
 
 @app.command()
@@ -661,6 +1051,9 @@ def stream(
     url: Annotated[str | None, typer.Argument(help='Resource URL (select a recorder and recording if omitted)')] = None,
     server: ServerOption = None,
     object_id: Annotated[str | None, typer.Option('--id', help='Recording ID')] = None,
+    resource_index: Annotated[
+        int | None, typer.Option('--resource', min=1, help='Resource number shown by info (default: stored recording)')
+    ] = None,
     start_ms: Annotated[int | None, typer.Option(help='Start position in milliseconds')] = None,
     end_ms: Annotated[int | None, typer.Option(help='End position in milliseconds')] = None,
     credentials: CredentialsOption = None,
@@ -669,6 +1062,8 @@ def stream(
     """Stream media to an external player through standard output."""
 
     _setup_logging(verbose)
+    if url is not None and resource_index is not None:
+        raise typer.BadParameter('Use --resource with a recorder and recording, or supply a URL, separately.')
     device_credentials = _load_credentials(credentials)
     time_range: TimeRange | None = None
     if start_ms is not None or end_ms is not None:
@@ -692,7 +1087,9 @@ def stream(
                 target = url
             else:
                 media_server = await _select_server(dlna, server)
-                target = _choose_resource(await _select_recording(media_server, object_id))
+                target = _choose_resource(
+                    await _select_recording(media_server, object_id), resource_index=resource_index
+                )
 
             stream_file = sys.stdout.buffer
 
@@ -728,189 +1125,6 @@ def stream(
 
 
 @app.command()
-def move(
-    output: Annotated[Path, typer.Argument(help='Output file')],
-    url: Annotated[
-        str | None, typer.Option('--url', help='Resource URL (select a recorder and recording if omitted)')
-    ] = None,
-    server: ServerOption = None,
-    object_id: Annotated[str | None, typer.Option('--id', help='Recording ID')] = None,
-    is_confirmed: Annotated[
-        bool, typer.Option('--yes', '-y', help='Skip confirmation before consuming a copy')
-    ] = False,
-    credentials: CredentialsOption = None,
-    verbose: VerboseOption = False,
-) -> None:
-    """
-    Save a complete recording with GET Move, consuming one copy on the source.
-    If only the final Move remains or copying is prohibited, the source recording is deleted permanently.
-    """
-
-    _setup_logging(verbose)
-    device_credentials = _load_credentials(credentials)
-    resume_path = _resume_state_path(output)
-    metadata_path = output.with_suffix('.xml')
-    if output.exists() is True or resume_path.exists() is True or metadata_path.exists() is True:
-        console.print(
-            f'[red]The output, program metadata XML, or previous Move resume state already exists: {output}[/red]'
-        )
-        raise typer.Exit(1)
-
-    async def main() -> None:
-        media_server: MediaServer | None = None
-        async with (
-            DLNAClient() as dlna,
-            DTCPClient(
-                device_credentials, srm=_device_store.load_srm(), on_srm_update=_device_store.save_srm
-            ) as client,
-        ):
-            target: Resource | str
-            recording: Recording | None = None
-            if url is not None:
-                target = url
-            else:
-                media_server = await _select_server(dlna, server)
-                recording = await _select_recording(media_server, object_id)
-                if _is_broadcast(recording) is True:
-                    console.print(f'[red]{recording.title} is a live channel and cannot be moved.[/red]')
-                    raise typer.Exit(1)
-                target = _choose_resource(recording)
-
-            # Show the recording and copy count with its acquisition status before asking for confirmation
-            remaining = None
-            if recording is not None:
-                _print_recording(recording)
-                remaining = recording.protection.remaining_copy_count
-            else:
-                console.print(
-                    f'Recording: {target} (a URL was supplied, so the title and copy count were not retrieved)'
-                )
-            if remaining is not None and remaining.status == 'known' and remaining.value is not None:
-                # The count excludes the final Move, so zero means only that Move remains
-                if remaining.value == 0:
-                    console.print(
-                        '[bold red]Only the final Move remains. Moving will delete the source recording.[/bold red]'
-                    )
-            else:
-                console.print(
-                    '[bold yellow]The remaining copy count is unavailable. '
-                    'Moving will delete the source recording if only the final Move remains or copying is prohibited.[/bold yellow]'
-                )
-            if is_confirmed is False and sys.stdin.isatty() is True:
-                if (
-                    Confirm.ask(
-                        'Move this recording and consume one copy on the source?', console=console, default=False
-                    )
-                    is False
-                ):
-                    raise typer.Exit(1)
-
-            # Some recorders omit program information from the SIT, so save DIDL-Lite metadata beside the recording
-            ## Write it before the Move in the same format as receive
-            if recording is not None:
-                metadata_path.write_text(recording.raw_xml, encoding='utf-8')
-
-            sink = FileSink(output)
-            try:
-                with _new_progress() as progress:
-                    written = await client.move(
-                        target,
-                        sink,
-                        on_resume_state=lambda state: _save_resume_state(resume_path, state),
-                        on_event=ProgressReporter(progress, 'Move'),
-                    )
-            except DLNAError as ex:
-                if media_server is not None:
-                    raise media_server.interpret_http_error(ex, str(target)) from ex
-                raise
-            except MoveCommitmentRejectedError as ex:
-                _print_commitment_rejected(ex, output)
-                raise typer.Exit(1) from ex
-            console.print(f'Move completed: {output} ({written} bytes)')
-
-            # Query the source again and show when its copy count reflects the Move
-            if media_server is not None and recording is not None and remaining is not None:
-                await _requery_copy_count(media_server, recording, remaining)
-
-    _execute(main(), resume_path=resume_path)
-
-
-async def _requery_copy_count(media_server: MediaServer, recording: Recording, before: ProtectionValue[int]) -> None:
-    """
-    Query and display the source copy count alongside its value before the Move.
-    DBR-Z620 updates the count about a minute after completion, so poll until it changes.
-
-    Args:
-        media_server (MediaServer): Source recorder
-        recording (Recording): Moved recording
-        before (ProtectionValue[int]): Copy count obtained before the Move
-    """
-
-    if before.status != 'known':
-        return
-    with console.status('Checking the remaining copy count on the source...'):
-        for _ in range(_COPY_COUNT_REQUERY_ATTEMPTS):
-            await asyncio.sleep(_COPY_COUNT_REQUERY_INTERVAL)
-            try:
-                item = await media_server.get_metadata(recording.id)
-            except DLNAError:
-                # A recording with no copies remaining is deleted from the source and cannot be queried
-                console.print('Could not query the source recording; it may have been deleted.')
-                return
-            if isinstance(item, Container):
-                return
-            after = item.protection.remaining_copy_count
-            if (after.status, after.value) != (before.status, before.value):
-                console.print(f'Source copies remaining: {_format_protection(before)} -> {_format_protection(after)}')
-                return
-    console.print(f'The source still reports {_format_protection(before)} copies remaining; its update may be delayed.')
-
-
-@app.command()
-def resume(
-    output: Annotated[Path, typer.Argument(help='Move output file')],
-    credentials: CredentialsOption = None,
-    verbose: VerboseOption = False,
-) -> None:
-    """Resume finalization of a Move whose response was lost, without receiving the recording again."""
-
-    _setup_logging(verbose)
-    device_credentials = _load_credentials(credentials)
-    resume_path = _resume_state_path(output)
-    if resume_path.exists() is False:
-        console.print(f'[red]Move resume state not found: {resume_path}[/red]')
-        raise typer.Exit(1)
-    try:
-        resume_state = MoveResumeState.model_validate_json(resume_path.read_text(encoding='utf-8'))
-    except (ValidationError, OSError) as ex:
-        console.print(f'[red]Could not load Move resume state: {resume_path} ({ex})[/red]')
-        raise typer.Exit(1) from ex
-
-    async def main() -> None:
-        # If finalization was verified and data is already in place, retry only the completion notification
-        sink: FileSink | None = None
-        if resume_state.state == 'finalizing' or FileSink(output).pending_path.exists() is True:
-            sink = FileSink.resume(output)
-        async with DTCPClient(
-            device_credentials, srm=_device_store.load_srm(), on_srm_update=_device_store.save_srm
-        ) as client:
-            try:
-                with _new_progress() as progress:
-                    written = await client.resume_move(
-                        resume_state,
-                        sink,
-                        on_resume_state=lambda state: _save_resume_state(resume_path, state),
-                        on_event=ProgressReporter(progress, 'Move'),
-                    )
-            except MoveCommitmentRejectedError as ex:
-                _print_commitment_rejected(ex, output)
-                raise typer.Exit(1) from ex
-        console.print(f'Move completed: {output} ({written} bytes)')
-
-    _execute(main(), resume_path=resume_path)
-
-
-@app.command()
 def receive(
     directory: Annotated[Path, typer.Argument(help='Directory for received recordings and program metadata')],
     interface: Annotated[
@@ -934,18 +1148,66 @@ def receive(
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
 
+    sidecars: dict[str, MetadataSidecar] = {}
+
     def create_sink(recording: Recording) -> FileSink:
-        # Save program metadata XML beside the recording
+        """
+        Save the incoming metadata and prepare a media file.
+
+        Args:
+            recording (Recording): Metadata supplied by the sender
+
+        Returns:
+            FileSink: Media destination
+        """
+
+        # Incoming transfers provide their original CreateObject metadata, but no discoverable source endpoint
         output = _dubbing_output_path(directory, recording)
-        output.with_suffix('.xml').write_text(recording.raw_xml, encoding='utf-8')
+        sink = FileSink(output)
+        # Preserve metadata for completed media and for full data retained for finalization recovery
+        if output.exists() is True or sink.pending_path.exists() is True:
+            raise FileExistsError(f'Received recording data already exists beside {output}.')
+        # The sender can retry the same registered upload after its incomplete media has been discarded
+        sidecar = MetadataSidecar.resume(output)
+        if sidecar is None:
+            sidecar = MetadataSidecar(
+                output,
+                RecordingMetadata(
+                    recording=recording,
+                    profile='generic',
+                    profile_unverified=False,
+                    observed_at=datetime.now(UTC),
+                    queries=(MetadataQuery(name='source_details', status='not_observed'),),
+                ),
+            )
+        elif sidecar.metadata.recording.id != recording.id:
+            raise FileExistsError(f'Metadata for a different recording already exists beside {output}.')
+        sidecars[recording.id] = sidecar
+        _print_recording(recording)
         console.print(f'Incoming transfer accepted: {recording.title} -> {output}')
-        return FileSink(output)
+        return sink
 
     def save_resume_state(recording: Recording, state: MoveResumeState | None) -> None:
         # Save resume state beside the output, as in move, so `pydtcpip resume <output>` can resume finalization
-        _save_resume_state(_resume_state_path(_dubbing_output_path(directory, recording)), state)
+        save_move_resume_state(resume_state_path(_dubbing_output_path(directory, recording)), state)
 
     progress = _new_progress()
+    reporter = ProgressReporter(progress, 'Receiving')
+
+    def on_event(event: TransferEvent) -> None:
+        """
+        Append transfer metadata and update the receiver's progress display.
+
+        Args:
+            event (TransferEvent): Incoming transfer event
+        """
+
+        sidecar = sidecars.get(event.transfer_id)
+        if sidecar is not None:
+            sidecar.on_event(event)
+            if isinstance(event, (MoveCompleted, MoveCancelled, MoveFinalizeRejected, MoveResumeRequired)):
+                sidecars.pop(event.transfer_id)
+        reporter(event)
 
     async def main() -> None:
         receiver = DubbingReceiver(
@@ -958,7 +1220,7 @@ def receive(
             srm=_device_store.load_srm(),
             on_srm_update=_device_store.save_srm,
             on_resume_state=save_resume_state,
-            on_event=ProgressReporter(progress, 'Receiving'),
+            on_event=on_event,
         )
         await receiver.start()
         console.print('Listening. Select this destination on the recorder. Press Ctrl+C to stop.')
@@ -997,13 +1259,12 @@ def dump(
     _setup_logging(verbose)
 
     async def main() -> None:
-        async with aiohttp.ClientSession() as http_session:
-            dlna = DLNAClient(http_session=http_session)
+        async with DLNAClient() as dlna:
             media_server = await _select_server(dlna, server)
             files = await dump_media_server(
                 media_server,
                 output_directory,
-                http_session=http_session,
+                http_session=dlna.http_session,
                 max_recordings=max_recordings,
                 should_mask=should_mask,
             )

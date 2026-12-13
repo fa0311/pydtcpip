@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Self
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -101,7 +102,7 @@ class DTCPClient:
 
     async def probe(self, target: Resource | str, *, time_range: TimeRange | None = None) -> MediaInfo:
         """
-        Obtain the DTCP-IP authentication endpoint and transfer information from a media HEAD response.
+        Obtain transfer information from a media HEAD response, using resource metadata if needed for authentication.
 
         Args:
             target (Resource | str): Resource or its URL
@@ -112,8 +113,9 @@ class DTCPClient:
         """
 
         url = target.url if isinstance(target, Resource) else target
+        resource = target if isinstance(target, Resource) else None
         headers = self._request_headers(time_range=time_range)
-        async with self._open('HEAD', url, headers) as (_, media_info):
+        async with self._open('HEAD', url, headers, resource=resource) as (_, media_info):
             return media_info
 
     async def stream(
@@ -140,17 +142,21 @@ class DTCPClient:
 
         transfer_id = uuid.uuid4().hex
         url = target.url if isinstance(target, Resource) else target
-        cleartext_size = target.cleartext_size if isinstance(target, Resource) else None
+        resource = target if isinstance(target, Resource) else None
+        cleartext_size = resource.cleartext_size if resource is not None else None
 
         # Obtain the authentication endpoint with HEAD and authenticate before requesting the body
-        media_info = await self.probe(url, time_range=time_range)
+        media_info = await self.probe(target, time_range=time_range)
         await dispatch_event(on_event, MediaInfoReceived(transfer_id=transfer_id, media_info=media_info))
         result = await self._authenticate(media_info, is_move=False, transfer_id=transfer_id, on_event=on_event)
         exchange_key = result.exchange_key
 
         headers = self._request_headers(time_range=time_range)
-        async with self._open('GET', url, headers) as (response, received_info):
-            if (received_info.host, received_info.port) != (media_info.host, media_info.port):
+        async with self._open('GET', url, headers, resource=resource) as (response, received_info):
+            await dispatch_event(
+                on_event, MediaInfoReceived(transfer_id=transfer_id, media_info=received_info, method='GET')
+            )
+            if (received_info.host.lower(), received_info.port) != (media_info.host.lower(), media_info.port):
                 raise DTCPError('The HEAD and GET responses specify different DTCP-IP authentication endpoints.')
             await dispatch_event(
                 on_event,
@@ -206,18 +212,24 @@ class DTCPClient:
         *,
         on_resume_state: ResumeStateCallback | None = None,
         on_event: EventCallback | None = None,
+        reconnect_without_authentication: bool = False,
+        finalize_delay: float = 0.0,
     ) -> int:
         """
         Receive a complete recording by GET Move and finalize after the sink persists it.
         This consumes one source copy; if only the final Move remains or copying is prohibited, the source recording is deleted.
-        If the finalize or completion response is lost, the complete data and resume state are retained and an exception
-        is raised. Use resume_move() to finalize the same transfer.
+        If the finalize or completion response is still missing after retries, the complete data and resume state
+        are retained. Use resume_move() to finalize the same transfer.
 
         Args:
             target (Resource | str): Resource or its URL
             sink (Sink): Destination for decrypted recording data
             on_resume_state (ResumeStateCallback | None): Callback to persist resume state before finalization
             on_event (EventCallback | None): Event callback
+            reconnect_without_authentication (bool): Use the saved Move key on a fresh TCP connection without
+                another authentication exchange. Enable this for sources that close the connection after authentication.
+            finalize_delay (float): Seconds to wait after persisting the recording before requesting finalization,
+                for sources that refuse a finalize request sent immediately after the transfer ends
 
         Returns:
             int: Number of recording bytes written to the sink
@@ -252,9 +264,14 @@ class DTCPClient:
             timeout=self._timeout,
             connection=(reader, writer),
             connect=self._move_control_connector(
-                media_info.host, media_info.port, transfer_id=transfer_id, on_event=on_event
+                media_info.host,
+                media_info.port,
+                transfer_id=transfer_id,
+                on_event=on_event,
+                reconnect_without_authentication=reconnect_without_authentication,
             ),
             on_event=on_event,
+            reconnect_without_authentication=reconnect_without_authentication,
         )
 
         try:
@@ -264,6 +281,9 @@ class DTCPClient:
             if self._supports_background_transfer(media_info) is True:
                 headers['transferMode.dlna.org'] = 'Background'
             async with self._open('GET', url, headers) as (response, received_info):
+                await dispatch_event(
+                    on_event, MediaInfoReceived(transfer_id=transfer_id, media_info=received_info, method='GET')
+                )
                 if (received_info.host, received_info.port) != (media_info.host, media_info.port):
                     raise DTCPError('The HEAD and GET responses specify different DTCP-IP authentication endpoints.')
 
@@ -293,7 +313,13 @@ class DTCPClient:
                     on_event=on_event,
                 )
 
-            await finish_move(transaction, sink, on_resume_state=on_resume_state, on_event=on_event)
+            await finish_move(
+                transaction,
+                sink,
+                on_resume_state=on_resume_state,
+                on_event=on_event,
+                finalize_delay=finalize_delay,
+            )
             return transaction.written_bytes
 
         except BaseException:
@@ -309,6 +335,7 @@ class DTCPClient:
         *,
         on_resume_state: ResumeStateCallback | None = None,
         on_event: EventCallback | None = None,
+        reconnect_without_authentication: bool | None = None,
     ) -> int:
         """
         Resume finalization of a Move whose finalize or completion response was lost after saving the recording.
@@ -322,18 +349,28 @@ class DTCPClient:
                 and the sink has already been committed
             on_resume_state (ResumeStateCallback | None): Callback for updated resume state
             on_event (EventCallback | None): Event callback
+            reconnect_without_authentication (bool | None): Override the saved connection policy, for example
+                when restoring an older resume state for a source that closes the connection after authentication
 
         Returns:
             int: Number of committed recording bytes
         """
 
         transfer_id = uuid.uuid4().hex
+        if reconnect_without_authentication is not None:
+            resume_state = resume_state.model_copy(
+                update={'reconnect_without_authentication': reconnect_without_authentication}
+            )
         transaction = MoveTransaction.from_resume_state(
             resume_state,
             transfer_id=transfer_id,
             timeout=self._timeout,
             connect=self._move_control_connector(
-                resume_state.host, resume_state.port, transfer_id=transfer_id, on_event=on_event
+                resume_state.host,
+                resume_state.port,
+                transfer_id=transfer_id,
+                on_event=on_event,
+                reconnect_without_authentication=resume_state.reconnect_without_authentication,
             ),
             on_event=on_event,
         )
@@ -347,32 +384,39 @@ class DTCPClient:
             await transaction.close()
 
     def _move_control_connector(
-        self, host: str, port: int, *, transfer_id: str, on_event: EventCallback | None
+        self,
+        host: str,
+        port: int,
+        *,
+        transfer_id: str,
+        on_event: EventCallback | None,
+        reconnect_without_authentication: bool,
     ) -> MoveControlConnector:
         """
-        Create a function that authenticates a control connection for retrying Move finalization or completion.
+        Create a function that opens a control connection for retrying Move finalization or completion.
 
         Args:
             host (str): Source authentication address
             port (int): Source authentication port
             transfer_id (str): Transfer identifier for events
             on_event (EventCallback | None): Event callback
+            reconnect_without_authentication (bool): Whether to reuse the Move key without another authentication exchange
 
         Returns:
-            MoveControlConnector: Function returning an authenticated control connection
+            MoveControlConnector: Function returning a control connection for finalization retries
         """
 
         async def connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-            # The specification requires only a new TCP connection, but DBR-Z620 closes unauthenticated finalize requests
-            ## On a normally authenticated connection it rejects finalize requests without resume state
             reader, writer = await open_ake_connection(host, port, timeout=self._timeout)
-            try:
-                await self._run_authentication(
-                    reader, writer, host, port, is_move=False, transfer_id=transfer_id, on_event=on_event
-                )
-            except BaseException:
-                writer.close()
-                raise
+            # Some sources, including DBR-Z620, require authentication on the new control connection
+            if reconnect_without_authentication is False:
+                try:
+                    await self._run_authentication(
+                        reader, writer, host, port, is_move=False, transfer_id=transfer_id, on_event=on_event
+                    )
+                except BaseException:
+                    writer.close()
+                    raise
             return reader, writer
 
         return connect
@@ -478,7 +522,12 @@ class DTCPClient:
 
     @asynccontextmanager
     async def _open(
-        self, method: str, url: str, headers: dict[str, str]
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        *,
+        resource: Resource | None = None,
     ) -> AsyncGenerator[tuple[aiohttp.ClientResponse, MediaInfo]]:
         """
         Send a media HTTP request and validate its DTCP-IP response and authentication endpoint.
@@ -487,6 +536,7 @@ class DTCPClient:
             method (str): HEAD or GET
             url (str): Resource URL
             headers (dict[str, str]): HTTP headers
+            resource (Resource | None): Advertised recording resource eligible for endpoint fallback
 
         Yields:
             tuple[aiohttp.ClientResponse, MediaInfo]: Response before reading its body and parsed media information
@@ -507,16 +557,54 @@ class DTCPClient:
                 # Include HTTP status in errors; the caller interprets device-specific meanings such as client refusal
                 if response.status >= 400:
                     raise DLNAError(
-                        f'Media {method} request failed (HTTP {response.status}).', http_status=response.status
+                        f'Media {method} request failed (HTTP {response.status}).',
+                        http_status=response.status,
+                        # Preserve diagnostic fields without copying cookies or authentication headers into exceptions
+                        diagnostic_headers={
+                            name: response.headers[name]
+                            for name in ('error-info', 'Error.pxn.panasonic.com')
+                            if name in response.headers
+                        },
                     )
 
-                # DTCP-IP responses advertise the authentication endpoint in Content-Type parameters
+                # Some recorders return a media Content-Type without the advertised DTCP-IP wrapper
                 content_type, parameters = parse_content_type(response.headers.get('Content-Type', ''))
-                if content_type != 'application/x-dtcp1':
-                    raise DTCPError(f'The stream is not protected by DTCP-IP (Content-Type: {content_type}).')
+                content_format = parameters.get('CONTENTFORMAT')
                 host = parameters.get('DTCP1HOST', '')
                 port = parameters.get('DTCP1PORT', '')
-                if host == '' or port.isdecimal() is False or not 1 <= int(port) <= 65535:
+
+                if content_type != 'application/x-dtcp1':
+                    if resource is None or not resource.protocol_info.is_dtcp:
+                        raise DTCPError(f'The stream is not protected by DTCP-IP (Content-Type: {content_type}).')
+                    if response.status not in (200, 206):
+                        raise DLNAError(
+                            f'Media {method} request did not return a recording response (HTTP {response.status}).',
+                            http_status=response.status,
+                        )
+
+                    xml_parameters = resource.protocol_info.content_type_parameters
+                    xml_host = xml_parameters.get('DTCP1HOST', '')
+                    xml_port = xml_parameters.get('DTCP1PORT', '')
+                    parsed_url = urlsplit(url)
+
+                    # The fallback must use an authentication endpoint on the same host as the resource URL
+                    if (
+                        parsed_url.scheme not in ('http', 'https')
+                        or parsed_url.hostname is None
+                        or xml_host == ''
+                        or xml_host.lower() != parsed_url.hostname.lower()
+                        or not xml_port.isdecimal()
+                        or not 1 <= int(xml_port) <= 65535
+                    ):
+                        raise DTCPError(
+                            'The Resource DTCP-IP authentication endpoint is missing, invalid, '
+                            'or does not match the resource host.'
+                        )
+
+                    host = xml_host
+                    port = xml_port
+                    content_format = xml_parameters.get('CONTENTFORMAT')
+                elif host == '' or port.isdecimal() is False or not 1 <= int(port) <= 65535:
                     raise DTCPError('The HTTP response has no valid DTCP-IP authentication endpoint.')
 
                 time_range = response.headers.get('TimeSeekRange.dlna.org')
@@ -528,7 +616,7 @@ class DTCPClient:
                     host=host,
                     port=int(port),
                     content_type=content_type,
-                    content_format=parameters.get('CONTENTFORMAT'),
+                    content_format=content_format,
                     content_features=response.headers.get('contentFeatures.dlna.org'),
                     content_length=int(content_length)
                     if content_length is not None and content_length.isdecimal()

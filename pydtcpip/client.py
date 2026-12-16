@@ -15,7 +15,7 @@ from pydtcpip.dlna.protocol_info import parse_content_type
 from pydtcpip.dtcp.ake import AuthenticationResult, SRMUpdateCallback, authenticate, open_ake_connection
 from pydtcpip.dtcp.crypto import DeviceCredentials
 from pydtcpip.dtcp.move import MoveControlConnector, MoveTransaction
-from pydtcpip.dtcp.pcp import ProtectedPacket, decrypt_packet, read_packets
+from pydtcpip.dtcp.pcp import ProtectedPacket, read_decrypted_content, read_packet_header, read_packets
 from pydtcpip.dtcp.srm import SRM
 from pydtcpip.errors import DLNAError, DTCPError
 from pydtcpip.events import (
@@ -170,35 +170,39 @@ class DTCPClient:
             http_bytes = 0
             content_bytes = 0
             is_first_packet = True
-            async for packet in self._read_packets(response):
-                if is_first_packet is True:
-                    await dispatch_transfer_protection(on_event, transfer_id, packet)
-                    is_first_packet = False
+            try:
+                while (header := await read_packet_header(response.content)) is not None:
+                    if is_first_packet is True:
+                        await dispatch_transfer_protection(on_event, transfer_id, header)
+                        is_first_packet = False
 
-                # Reauthenticate to receive a new exchange key when the source rotates it
-                if packet.exchange_key_label != exchange_key.label:
-                    _LOGGER.info('The source rotated the exchange key; authenticating again.')
-                    result = await self._authenticate(
-                        media_info, is_move=False, transfer_id=transfer_id, on_event=on_event
+                    # Reauthenticate to receive a new exchange key when the source rotates it
+                    if header.exchange_key_label != exchange_key.label:
+                        _LOGGER.info('The source rotated the exchange key; authenticating again.')
+                        result = await self._authenticate(
+                            media_info, is_move=False, transfer_id=transfer_id, on_event=on_event
+                        )
+                        exchange_key = result.exchange_key
+                        if header.exchange_key_label != exchange_key.label:
+                            raise DTCPError('The exchange key label still does not match after reauthentication.')
+
+                    # Pass content on as it arrives; a live source sends one packet over several seconds
+                    http_bytes += len(header.wire_bytes)
+                    async for cleartext in read_decrypted_content(response.content, header, exchange_key.value):
+                        content_bytes += len(cleartext)
+                        await on_data(cleartext)
+                    http_bytes += header.encrypted_length
+                    await dispatch_event(
+                        on_event,
+                        TransferProgressed(
+                            transfer_id=transfer_id,
+                            http_bytes=http_bytes,
+                            content_bytes=content_bytes,
+                            written_bytes=content_bytes,
+                        ),
                     )
-                    exchange_key = result.exchange_key
-                    if packet.exchange_key_label != exchange_key.label:
-                        raise DTCPError('The exchange key label still does not match after reauthentication.')
-
-                cleartext = decrypt_packet(packet, exchange_key.value)
-                http_bytes += len(packet.wire_bytes)
-                content_bytes += len(cleartext)
-                if len(cleartext) > 0:
-                    await on_data(cleartext)
-                await dispatch_event(
-                    on_event,
-                    TransferProgressed(
-                        transfer_id=transfer_id,
-                        http_bytes=http_bytes,
-                        content_bytes=content_bytes,
-                        written_bytes=content_bytes,
-                    ),
-                )
+            except aiohttp.ClientPayloadError as ex:
+                raise DTCPError('The media HTTP body ended before all data arrived.') from ex
 
             await dispatch_event(
                 on_event, TransferReceived(transfer_id=transfer_id, http_bytes=http_bytes, content_bytes=content_bytes)

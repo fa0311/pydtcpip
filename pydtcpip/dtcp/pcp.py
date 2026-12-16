@@ -23,10 +23,17 @@ class ExactReader(Protocol):
     async def readexactly(self, n: int) -> bytes: ...
 
 
+class PartialReader(ExactReader, Protocol):
+    """Async reader that can also return fewer bytes than requested as soon as they arrive."""
+
+    async def read(self, n: int = -1) -> bytes: ...
+
+
 class ProtectedPacket(BaseModel):
     """
     A DTCP-IP protected packet.
     wire_bytes contains the 14-byte header and encrypted data including padding.
+    A packet returned by read_packet_header() contains only the header.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -69,6 +76,42 @@ class ProtectedPacket(BaseModel):
 
         return int.from_bytes(self.wire_bytes[10:PCP_HEADER_SIZE], 'big')
 
+    @property
+    def encrypted_length(self) -> int:
+        """Return the length of the encrypted data, which is padded to a multiple of the AES block size."""
+
+        return (self.content_length + _BLOCK_SIZE - 1) // _BLOCK_SIZE * _BLOCK_SIZE
+
+
+async def read_packet_header(reader: ExactReader) -> ProtectedPacket | None:
+    """
+    Read the header of the next PCP from an HTTP body.
+    Return None when the body ends at a packet boundary and raise DTCPError if it ends within the header.
+
+    Args:
+        reader (ExactReader): HTTP body reader
+
+    Returns:
+        ProtectedPacket | None: Packet containing only the header, or None at the end of the body
+    """
+
+    # Only an end of body at the start of a header is a normal end to the PCP sequence
+    try:
+        header = await reader.readexactly(PCP_HEADER_SIZE)
+    except asyncio.IncompleteReadError as ex:
+        if len(ex.partial) == 0:
+            return None
+        raise DTCPError(
+            f'The protected packet header is truncated ({len(ex.partial)} / {PCP_HEADER_SIZE} bytes).'
+        ) from ex
+
+    if header[0] >> 6 != 0:
+        raise DTCPError('Received a packet that is not a DTCP-IP PCP.')
+    content_length = int.from_bytes(header[10:PCP_HEADER_SIZE], 'big')
+    if content_length > _MAX_CONTENT_LENGTH:
+        raise DTCPError(f'The protected packet content length exceeds the limit ({content_length} bytes).')
+    return ProtectedPacket(wire_bytes=header)
+
 
 async def read_packets(reader: ExactReader) -> AsyncIterator[ProtectedPacket]:
     """
@@ -84,31 +127,54 @@ async def read_packets(reader: ExactReader) -> AsyncIterator[ProtectedPacket]:
     """
 
     while True:
-        # Only an end of body at the start of a header is a normal end to the PCP sequence
-        try:
-            header = await reader.readexactly(PCP_HEADER_SIZE)
-        except asyncio.IncompleteReadError as ex:
-            if len(ex.partial) == 0:
-                return
-            raise DTCPError(
-                f'The protected packet header is truncated ({len(ex.partial)} / {PCP_HEADER_SIZE} bytes).'
-            ) from ex
-
-        if header[0] >> 6 != 0:
-            raise DTCPError('Received a packet that is not a DTCP-IP PCP.')
-        content_length = int.from_bytes(header[10:PCP_HEADER_SIZE], 'big')
-        if content_length > _MAX_CONTENT_LENGTH:
-            raise DTCPError(f'The protected packet content length exceeds the limit ({content_length} bytes).')
-
-        # Encrypted data is padded to a multiple of the AES block size
-        encrypted_length = (content_length + _BLOCK_SIZE - 1) // _BLOCK_SIZE * _BLOCK_SIZE
+        header = await read_packet_header(reader)
+        if header is None:
+            return
+        encrypted_length = header.encrypted_length
         try:
             body = await reader.readexactly(encrypted_length)
         except asyncio.IncompleteReadError as ex:
             raise DTCPError(
                 f'The protected packet is truncated ({len(ex.partial)} / {encrypted_length} bytes).'
             ) from ex
-        yield ProtectedPacket(wire_bytes=header + body)
+        yield ProtectedPacket(wire_bytes=header.wire_bytes + body)
+
+
+async def read_decrypted_content(
+    reader: PartialReader, header: ProtectedPacket, exchange_key: bytes
+) -> AsyncIterator[bytes]:
+    """
+    Read the body of a PCP whose header was read by read_packet_header() and decrypt it as it arrives.
+    A live source sends a large PCP at the pace of the broadcast, so waiting for the whole packet delays its content.
+    The caller holding the key is responsible for checking its label.
+
+    Args:
+        reader (PartialReader): HTTP body reader positioned just after the header
+        header (ProtectedPacket): Header returned by read_packet_header()
+        exchange_key (bytes): 12-byte exchange key received during authentication
+
+    Yields:
+        bytes: Content from the source without padding, in the pieces that arrived
+    """
+
+    content_key, iv = derive_content_key(exchange_key, header.encryption_mode, header.nonce)
+    decryptor = Cipher(algorithms.AES128(content_key), modes.CBC(iv)).decryptor()
+    encrypted_length = header.encrypted_length
+    remaining = encrypted_length
+    content_remaining = header.content_length
+    while remaining > 0:
+        encrypted = await reader.read(remaining)
+        if len(encrypted) == 0:
+            raise DTCPError(
+                f'The protected packet is truncated ({encrypted_length - remaining} / {encrypted_length} bytes).'
+            )
+        remaining -= len(encrypted)
+
+        # The decryptor holds back an incomplete AES block until the rest of it arrives
+        cleartext = decryptor.update(encrypted)[:content_remaining]
+        content_remaining -= len(cleartext)
+        if len(cleartext) > 0:
+            yield cleartext
 
 
 def decrypt_packet(packet: ProtectedPacket, exchange_key: bytes) -> bytes:
